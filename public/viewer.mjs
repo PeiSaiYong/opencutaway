@@ -1,0 +1,1785 @@
+import * as THREE from './vendor/three-0.187.0.min.js';
+
+const DEFAULT_PRESET_ID = 'firecrawl-repo';
+const DEFAULT_EXPLODE_PCT = 72;
+const SELECT_HEX = 0xf97316;
+const UNVERIFIED_HEX = 0xf59e0b;
+const AXIS_HEX = 0x38bdf8;
+const MAX_TARGET_LENGTH = 300;
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+const SCENE_MODES = new Set(['repo', 'url', 'ticker', 'protein']);
+const SOLID_KINDS = new Set(['box', 'cyl', 'ball', 'ring', 'tube']);
+const SOLID_ROLES = new Set(['shell', 'core', 'layer', 'connector']);
+const EVIDENCE_TIERS = new Set(['verified', 'experimental', 'unverified']);
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const GITHUB_SHORTHAND_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?\/[A-Za-z0-9._-]+$/;
+const SCHEMELESS_DOMAIN_RE = /^(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}(?::\d+)?(?:[/?#].*)?$/;
+const ISO_TIMESTAMP_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|([+-])(\d{2}):(\d{2}))$/;
+
+const PRESET_SCENE_ID_MAP = {
+  'firecrawl-repo': 'firecrawl-repo',
+  'nvda-fy2026': 'nvda',
+  'nvda': 'nvda',
+  'tp53-human': 'tp53',
+  'tp53': 'tp53',
+};
+
+// DOM references
+const dom = {
+  targetForm: document.getElementById('target-form'),
+  targetInput: document.getElementById('target-input'),
+  inspectBtn: document.getElementById('inspect-btn'),
+  presetButtons: Array.from(document.querySelectorAll('.preset-btn')),
+  verificationStatus: document.getElementById('verification-status'),
+  verificationStatusText: document.getElementById('verification-status-text'),
+  statusBanner: document.getElementById('status-banner'),
+  sceneTitle: document.getElementById('scene-title'),
+  sceneSubtitle: document.getElementById('scene-subtitle'),
+  stageTelemetry: document.getElementById('stage-telemetry'),
+  layerStrip: document.getElementById('layer-strip'),
+  viewportWrap: document.getElementById('viewport-wrap'),
+  cutawayCanvas: document.getElementById('cutaway-canvas'),
+  fallbackCanvas: document.getElementById('fallback-canvas'),
+  explodeSlider: document.getElementById('explode-slider'),
+  explodeReadout: document.getElementById('explode-readout'),
+  cutawayToggle: document.getElementById('cutaway-toggle'),
+  cutawayStateText: document.getElementById('cutaway-state-text'),
+  resetViewBtn: document.getElementById('reset-view-btn'),
+  receiptCredits: document.getElementById('receipt-credits'),
+  receiptSolidSwatch: document.getElementById('receipt-solid-swatch'),
+  receiptSolidLabel: document.getElementById('receipt-solid-label'),
+  receiptSolidMeta: document.getElementById('receipt-solid-meta'),
+  receiptTier: document.getElementById('receipt-tier'),
+  receiptTierText: document.getElementById('receipt-tier-text'),
+  receiptTitle: document.getElementById('receipt-title'),
+  receiptSourceMeta: document.getElementById('receipt-source-meta'),
+  receiptPath: document.getElementById('receipt-path'),
+  receiptQuote: document.getElementById('receipt-quote'),
+  receiptMetricsSection: document.getElementById('receipt-metrics-section'),
+  receiptMetrics: document.getElementById('receipt-metrics'),
+  receiptObserved: document.getElementById('receipt-observed'),
+  receiptLink: document.getElementById('receipt-link'),
+  firecrawlKeyInput: document.getElementById('firecrawl-key-input'),
+  clearKeyBtn: document.getElementById('clear-key-btn'),
+  keyStatus: document.getElementById('key-status'),
+};
+
+// Strictly in-memory optional user API key (never persisted to browser storage)
+let sessionFirecrawlKey = '';
+
+const state = {
+  scene: null,
+  activePreset: DEFAULT_PRESET_ID,
+  selectedSolidId: null,
+  explodePct: DEFAULT_EXPLODE_PCT,
+  cutawayEnabled: true,
+  rendererMode: 'webgl',
+  isSubmitting: false,
+  orbit: {
+    azimuth: THREE.MathUtils.degToRad(38),
+    elevation: THREE.MathUtils.degToRad(26),
+    distance: 13.5,
+    target: new THREE.Vector3(0, 0, 0),
+  },
+};
+
+// Active 3D / 2.5D runtime state
+let renderer = null;
+let threeScene = null;
+let camera = null;
+let modelRoot = null;
+let helperRoot = null;
+let floorGrid = null;
+let explodeAxisLine = null;
+let cutawayPlaneHelper = null;
+let clipPlane = new THREE.Plane(new THREE.Vector3(0, 0, -1), 0.15);
+let activeCanvas = dom.cutawayCanvas;
+let ctx2d = null;
+let solidEntries = [];
+let layerButtonsById = new Map();
+let rafPending = false;
+let loadRequestToken = 0;
+
+const raycaster = new THREE.Raycaster();
+const pointerNdc = new THREE.Vector2();
+
+function isSafeHttpsUrl(raw) {
+  if (typeof raw !== 'string' || !raw.startsWith('https://')) return false;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function isValidHexColor(raw) {
+  return typeof raw === 'string' && HEX_COLOR_RE.test(raw);
+}
+
+function isValidIsoTimestamp(raw) {
+  if (typeof raw !== 'string') return false;
+  const match = ISO_TIMESTAMP_RE.exec(raw);
+  if (!match) return false;
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  if (hour > 23 || minute > 59 || second > 59) return false;
+  if (match[7]) {
+    const offHour = Number(match[8]);
+    const offMin = Number(match[9]);
+    if (offHour > 23 || offMin > 59) return false;
+  }
+  const parsed = Date.parse(raw);
+  if (!Number.isFinite(parsed)) return false;
+  // Reject non-existent calendar dates like Feb 30 that Date.parse rolls over
+  const year = Number(match[1]);
+  const check = new Date(Date.UTC(year, month - 1, day));
+  return (
+    check.getUTCFullYear() === year &&
+    check.getUTCMonth() === month - 1 &&
+    check.getUTCDate() === day
+  );
+}
+
+function isFiniteTuple3(val, min = -Infinity, max = Infinity) {
+  if (!Array.isArray(val) || val.length !== 3) return false;
+  for (let i = 0; i < 3; i++) {
+    const n = val[i];
+    if (typeof n !== 'number' || !Number.isFinite(n) || n < min || n > max) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function getNormalizedTargetCandidate(rawTarget) {
+  if (/^https?:\/\//i.test(rawTarget)) {
+    return rawTarget;
+  }
+  if (/^repo:/i.test(rawTarget)) {
+    const rest = rawTarget.slice(5).trim();
+    if (/^https?:\/\//i.test(rest)) return rest;
+    if (GITHUB_SHORTHAND_RE.test(rest)) return `https://github.com/${rest}`;
+    return rest;
+  }
+  if (GITHUB_SHORTHAND_RE.test(rawTarget)) {
+    return `https://github.com/${rawTarget}`;
+  }
+  if (SCHEMELESS_DOMAIN_RE.test(rawTarget)) {
+    return `https://${rawTarget}`;
+  }
+  return rawTarget;
+}
+
+function validateSceneIntegrity(scene) {
+  if (!scene || typeof scene !== 'object' || Array.isArray(scene)) {
+    return { ok: false, error: 'Scene payload must be an object.' };
+  }
+  if (scene.schemaVersion !== '1.0') {
+    return { ok: false, error: 'Unsupported or missing CutawayScene schemaVersion.' };
+  }
+  if (!SCENE_MODES.has(scene.mode)) {
+    return { ok: false, error: 'Scene mode must be repo, url, ticker, or protein.' };
+  }
+  if (scene.explodeAxis !== undefined && !isFiniteTuple3(scene.explodeAxis)) {
+    return { ok: false, error: 'Scene explodeAxis must be a finite 3-tuple.' };
+  }
+  if (scene.cutawayPlane !== undefined) {
+    if (
+      !scene.cutawayPlane ||
+      typeof scene.cutawayPlane !== 'object' ||
+      !isFiniteTuple3(scene.cutawayPlane.normal) ||
+      typeof scene.cutawayPlane.constant !== 'number' ||
+      !Number.isFinite(scene.cutawayPlane.constant)
+    ) {
+      return { ok: false, error: 'Scene cutawayPlane is invalid.' };
+    }
+  }
+  if (scene.camera !== undefined) {
+    if (
+      !scene.camera ||
+      typeof scene.camera !== 'object' ||
+      typeof scene.camera.distance !== 'number' || !Number.isFinite(scene.camera.distance) ||
+      typeof scene.camera.azimuthDeg !== 'number' || !Number.isFinite(scene.camera.azimuthDeg) ||
+      typeof scene.camera.elevationDeg !== 'number' || !Number.isFinite(scene.camera.elevationDeg)
+    ) {
+      return { ok: false, error: 'Scene camera settings are invalid.' };
+    }
+  }
+  if (!Array.isArray(scene.groups) || scene.groups.length === 0 || scene.groups.length > 16) {
+    return { ok: false, error: 'Scene must define between 1 and 16 groups.' };
+  }
+  const groupIds = new Set();
+  for (const group of scene.groups) {
+    if (
+      !group ||
+      typeof group !== 'object' ||
+      Array.isArray(group) ||
+      typeof group.id !== 'string' ||
+      group.id.trim().length === 0 ||
+      FORBIDDEN_KEYS.has(group.id)
+    ) {
+      return { ok: false, error: 'Scene contains a group with an invalid or forbidden id.' };
+    }
+    if (groupIds.has(group.id)) {
+      return { ok: false, error: `Duplicate group id "${group.id}".` };
+    }
+    if (!isFiniteTuple3(group.explodeOffset)) {
+      return { ok: false, error: `Group "${group.id}" explodeOffset must be a finite 3-tuple.` };
+    }
+    groupIds.add(group.id);
+  }
+  if (!Array.isArray(scene.solids) || scene.solids.length === 0 || scene.solids.length > 64) {
+    return { ok: false, error: 'Scene must define between 1 and 64 solids.' };
+  }
+  if (!scene.receipts || typeof scene.receipts !== 'object' || Array.isArray(scene.receipts)) {
+    return { ok: false, error: 'Scene receipts map is missing or invalid.' };
+  }
+  for (const receiptKey of Object.getOwnPropertyNames(scene.receipts)) {
+    if (FORBIDDEN_KEYS.has(receiptKey)) {
+      return { ok: false, error: `Receipt map contains forbidden key "${receiptKey}".` };
+    }
+  }
+
+  const solidIds = new Set();
+  for (const solid of scene.solids) {
+    if (
+      !solid ||
+      typeof solid !== 'object' ||
+      Array.isArray(solid) ||
+      typeof solid.id !== 'string' ||
+      solid.id.trim().length === 0 ||
+      FORBIDDEN_KEYS.has(solid.id)
+    ) {
+      return { ok: false, error: 'Scene contains a solid with an invalid or forbidden id.' };
+    }
+    if (solidIds.has(solid.id)) {
+      return { ok: false, error: `Duplicate solid id "${solid.id}".` };
+    }
+    solidIds.add(solid.id);
+
+    if (typeof solid.groupId !== 'string' || !groupIds.has(solid.groupId)) {
+      return { ok: false, error: `Solid "${solid.id}" references unknown group "${solid.groupId}".` };
+    }
+    if (!SOLID_KINDS.has(solid.kind)) {
+      return { ok: false, error: `Solid "${solid.id}" has invalid geometry kind.` };
+    }
+    if (!SOLID_ROLES.has(solid.role)) {
+      return { ok: false, error: `Solid "${solid.id}" has invalid role.` };
+    }
+    if (!EVIDENCE_TIERS.has(solid.evidenceTier)) {
+      return { ok: false, error: `Solid "${solid.id}" has invalid evidenceTier.` };
+    }
+    if (!isFiniteTuple3(solid.position, -25, 25)) {
+      return { ok: false, error: `Solid "${solid.id}" position must be a finite 3-tuple in [-25, 25].` };
+    }
+    if (!isFiniteTuple3(solid.size, 0.08, 20)) {
+      return { ok: false, error: `Solid "${solid.id}" size must be a finite 3-tuple in [0.08, 20].` };
+    }
+    if (solid.rotationDeg !== undefined && !isFiniteTuple3(solid.rotationDeg, -360, 360)) {
+      return { ok: false, error: `Solid "${solid.id}" rotationDeg must be a finite 3-tuple in [-360, 360].` };
+    }
+    if (solid.localExplodeOffset !== undefined && !isFiniteTuple3(solid.localExplodeOffset, -15, 15)) {
+      return { ok: false, error: `Solid "${solid.id}" localExplodeOffset must be a finite 3-tuple in [-15, 15].` };
+    }
+    if (!isValidHexColor(solid.color)) {
+      return { ok: false, error: `Solid "${solid.id}" has invalid hex color.` };
+    }
+    if (typeof solid.opacity !== 'number' || !Number.isFinite(solid.opacity) || solid.opacity < 0.12 || solid.opacity > 1.0) {
+      return { ok: false, error: `Solid "${solid.id}" opacity must be finite in [0.12, 1.0].` };
+    }
+    if (typeof solid.clippable !== 'boolean') {
+      return { ok: false, error: `Solid "${solid.id}" clippable must be a boolean.` };
+    }
+    if (typeof solid.receiptId !== 'string' || solid.receiptId.length === 0 || FORBIDDEN_KEYS.has(solid.receiptId)) {
+      return { ok: false, error: `Solid "${solid.id}" has an invalid or missing receiptId.` };
+    }
+    if (!Object.prototype.hasOwnProperty.call(scene.receipts, solid.receiptId)) {
+      return { ok: false, error: `Solid "${solid.id}" references missing receipt "${solid.receiptId}".` };
+    }
+    const receipt = scene.receipts[solid.receiptId];
+    if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) {
+      return { ok: false, error: `Receipt "${solid.receiptId}" is invalid.` };
+    }
+    if (receipt.id !== solid.receiptId) {
+      return { ok: false, error: `Receipt key "${solid.receiptId}" does not match receipt.id.` };
+    }
+    if (!isSafeHttpsUrl(receipt.sourceUrl)) {
+      return { ok: false, error: `Receipt "${solid.receiptId}" has an invalid or non-HTTPS sourceUrl.` };
+    }
+    if (
+      typeof receipt.verbatimQuote !== 'string' ||
+      receipt.verbatimQuote.trim().length === 0 ||
+      receipt.verbatimQuote.length > 600
+    ) {
+      return { ok: false, error: `Receipt "${solid.receiptId}" must include a non-empty verbatimQuote (<= 600 chars).` };
+    }
+    if (!isValidIsoTimestamp(receipt.observedAt)) {
+      return { ok: false, error: `Receipt "${solid.receiptId}" has an invalid ISO-8601 observedAt timestamp.` };
+    }
+    if (!EVIDENCE_TIERS.has(receipt.evidenceTier)) {
+      return { ok: false, error: `Receipt "${solid.receiptId}" has an invalid evidenceTier.` };
+    }
+    if (solid.evidenceTier !== receipt.evidenceTier) {
+      return {
+        ok: false,
+        error: `Solid "${solid.id}" evidenceTier (${solid.evidenceTier}) does not match receipt "${solid.receiptId}" (${receipt.evidenceTier}).`,
+      };
+    }
+    if (receipt.metrics !== undefined && (!Array.isArray(receipt.metrics) || receipt.metrics.length > 8)) {
+      return { ok: false, error: `Receipt "${solid.receiptId}" metrics must be an array of at most 8 items.` };
+    }
+  }
+
+  return { ok: true };
+}
+
+function clamp(val, min, max) {
+  return Math.min(max, Math.max(min, val));
+}
+
+function showBanner(message, variant = 'info') {
+  if (!message) {
+    dom.statusBanner.hidden = true;
+    dom.statusBanner.textContent = '';
+    dom.statusBanner.className = 'status-banner';
+    dom.statusBanner.setAttribute('role', 'status');
+    dom.statusBanner.setAttribute('aria-live', 'polite');
+    return;
+  }
+  dom.statusBanner.hidden = false;
+  dom.statusBanner.className = `status-banner is-${variant}`;
+  dom.statusBanner.setAttribute('role', variant === 'error' ? 'alert' : 'status');
+  dom.statusBanner.setAttribute('aria-live', variant === 'error' ? 'assertive' : 'polite');
+  dom.statusBanner.textContent = message;
+}
+
+function syncExplodeSliderUI(pct) {
+  const value = clamp(Math.round(Number(pct) || 0), 0, 100);
+  const minVal = dom.explodeSlider.min || '0';
+  const maxVal = dom.explodeSlider.max || '100';
+  dom.explodeSlider.value = String(value);
+  dom.explodeSlider.setAttribute('aria-valuetext', `${value}%`);
+  // Sync custom properties explicitly so Safari (without typed attr()) renders active fill accurately
+  dom.explodeSlider.style.setProperty('--attr-min', minVal);
+  dom.explodeSlider.style.setProperty('--attr-max', maxVal);
+  dom.explodeSlider.style.setProperty('--control-value', String(value));
+  dom.explodeReadout.textContent = `${value}%`;
+  return value;
+}
+
+function syncCutawayButtonUI() {
+  dom.cutawayToggle.setAttribute('aria-pressed', state.cutawayEnabled ? 'true' : 'false');
+  dom.cutawayStateText.textContent = state.cutawayEnabled ? 'ON' : 'OFF';
+}
+
+function syncPresetButtonsUI(presetId) {
+  state.activePreset = presetId || null;
+  for (const btn of dom.presetButtons) {
+    const matches = Boolean(presetId && btn.dataset.preset === presetId);
+    btn.setAttribute('aria-pressed', matches ? 'true' : 'false');
+  }
+}
+
+function probeWebGLSupport() {
+  try {
+    const testCanvas = document.createElement('canvas');
+    testCanvas.width = 1;
+    testCanvas.height = 1;
+    const gl = testCanvas.getContext('webgl2', { antialias: true })
+      || testCanvas.getContext('webgl', { antialias: true });
+    if (!gl) return false;
+    const ext = gl.getExtension('WEBGL_lose_context');
+    if (ext) ext.loseContext();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function activateCanvas2DFallback(useSecondaryCanvas = false) {
+  state.rendererMode = 'canvas2d';
+  if (renderer) {
+    try {
+      renderer.dispose();
+    } catch {
+      // Ignore cleanup errors on lost context
+    }
+    renderer = null;
+  }
+
+  let targetCanvas = useSecondaryCanvas ? dom.fallbackCanvas : dom.cutawayCanvas;
+  let context = null;
+  try {
+    context = targetCanvas.getContext('2d');
+  } catch {
+    context = null;
+  }
+
+  if (!context && targetCanvas !== dom.fallbackCanvas) {
+    targetCanvas = dom.fallbackCanvas;
+    try {
+      context = targetCanvas.getContext('2d');
+    } catch {
+      context = null;
+    }
+  }
+
+  if (targetCanvas === dom.fallbackCanvas) {
+    dom.cutawayCanvas.hidden = true;
+    dom.fallbackCanvas.hidden = false;
+  } else {
+    dom.cutawayCanvas.hidden = false;
+    dom.fallbackCanvas.hidden = true;
+  }
+
+  activeCanvas = targetCanvas;
+  ctx2d = context;
+  bindCanvasPointerEvents(activeCanvas);
+  resizeViewport();
+  renderFrame();
+}
+
+function initRenderer() {
+  if (probeWebGLSupport()) {
+    try {
+      const webglRenderer = new THREE.WebGLRenderer({
+        canvas: dom.cutawayCanvas,
+        antialias: true,
+        alpha: true,
+        preserveDrawingBuffer: true,
+      });
+      if (webglRenderer.getContext()) {
+        renderer = webglRenderer;
+        state.rendererMode = 'webgl';
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+        renderer.localClippingEnabled = state.cutawayEnabled;
+        renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        renderer.toneMappingExposure = 1.15;
+        renderer.outputColorSpace = THREE.SRGBColorSpace;
+        renderer.setClearColor(0x090d14, 0);
+
+        threeScene = new THREE.Scene();
+        camera = new THREE.PerspectiveCamera(42, 16 / 9, 0.1, 220);
+
+        const ambient = new THREE.AmbientLight(0xdbe7f5, 0.8);
+        const hemi = new THREE.HemisphereLight(0x93c5fd, 0x0f172a, 0.88);
+        const keyLight = new THREE.DirectionalLight(0xffffff, 1.38);
+        keyLight.position.set(10, 16, 12);
+        const rimLight = new THREE.DirectionalLight(0x38bdf8, 0.78);
+        rimLight.position.set(-11, 8, -10);
+        const warmUnder = new THREE.DirectionalLight(0xf97316, 0.28);
+        warmUnder.position.set(5, -7, 7);
+
+        threeScene.add(ambient, hemi, keyLight, rimLight, warmUnder);
+
+        modelRoot = new THREE.Group();
+        helperRoot = new THREE.Group();
+        threeScene.add(helperRoot, modelRoot);
+
+        dom.cutawayCanvas.addEventListener('webglcontextlost', (event) => {
+          event.preventDefault();
+          activateCanvas2DFallback(true);
+        });
+
+        activeCanvas = dom.cutawayCanvas;
+        bindCanvasPointerEvents(activeCanvas);
+        resizeViewport();
+        return;
+      }
+    } catch {
+      // Fall through cleanly to Canvas2D fallback
+    }
+  }
+
+  activateCanvas2DFallback(false);
+}
+
+function disposeGroup(group) {
+  if (!group) return;
+  while (group.children.length > 0) {
+    const child = group.children[0];
+    group.remove(child);
+    child.traverse((obj) => {
+      if (obj.geometry && typeof obj.geometry.dispose === 'function') {
+        obj.geometry.dispose();
+      }
+      if (obj.material) {
+        if (Array.isArray(obj.material)) {
+          for (const mat of obj.material) {
+            if (mat && typeof mat.dispose === 'function') mat.dispose();
+          }
+        } else if (typeof obj.material.dispose === 'function') {
+          obj.material.dispose();
+        }
+      }
+    });
+  }
+}
+
+function buildSolidGeometry(solid) {
+  const sx = Math.max(0.08, Number(solid.size?.[0]) || 1);
+  const sy = Math.max(0.08, Number(solid.size?.[1]) || 1);
+  const sz = Math.max(0.08, Number(solid.size?.[2]) || 1);
+
+  switch (solid.kind) {
+    case 'cyl':
+      return new THREE.CylinderGeometry(sx, sz, sy, 32);
+    case 'ball': {
+      const geo = new THREE.SphereGeometry(sx, 32, 24);
+      geo.scale(1, sy / sx, sz / sx);
+      return geo;
+    }
+    case 'ring':
+      return new THREE.TorusGeometry(sx, sy, 16, 48);
+    case 'tube':
+      return new THREE.CylinderGeometry(sx, sz, sy, 32, 1, true);
+    case 'box':
+    default:
+      return new THREE.BoxGeometry(sx, sy, sz);
+  }
+}
+
+function buildBallMeridianGeometry(sx, sy, sz, segments = 48) {
+  const vertices = [];
+  const scaleY = sy / sx;
+  const scaleZ = sz / sx;
+  const r = sx * 1.004;
+
+  // XY meridian
+  for (let i = 0; i < segments; i++) {
+    const a0 = (i / segments) * Math.PI * 2;
+    const a1 = ((i + 1) / segments) * Math.PI * 2;
+    vertices.push(
+      Math.cos(a0) * r, Math.sin(a0) * r * scaleY, 0,
+      Math.cos(a1) * r, Math.sin(a1) * r * scaleY, 0
+    );
+  }
+  // XZ equator
+  for (let i = 0; i < segments; i++) {
+    const a0 = (i / segments) * Math.PI * 2;
+    const a1 = ((i + 1) / segments) * Math.PI * 2;
+    vertices.push(
+      Math.cos(a0) * r, 0, Math.sin(a0) * r * scaleZ,
+      Math.cos(a1) * r, 0, Math.sin(a1) * r * scaleZ
+    );
+  }
+  // YZ meridian
+  for (let i = 0; i < segments; i++) {
+    const a0 = (i / segments) * Math.PI * 2;
+    const a1 = ((i + 1) / segments) * Math.PI * 2;
+    vertices.push(
+      0, Math.cos(a0) * r * scaleY, Math.sin(a0) * r * scaleZ,
+      0, Math.cos(a1) * r * scaleY, Math.sin(a1) * r * scaleZ
+    );
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
+  return geo;
+}
+
+function buildEdgeGeometry(solid, mainGeo) {
+  const sx = Math.max(0.08, Number(solid.size?.[0]) || 1);
+  const sy = Math.max(0.08, Number(solid.size?.[1]) || 1);
+  const sz = Math.max(0.08, Number(solid.size?.[2]) || 1);
+  const isUnverified = solid.evidenceTier === 'unverified';
+
+  if (solid.kind === 'ball') {
+    if (isUnverified) {
+      const lowSphere = new THREE.SphereGeometry(sx * 1.004, 14, 10);
+      lowSphere.scale(1, sy / sx, sz / sx);
+      const wire = new THREE.WireframeGeometry(lowSphere);
+      lowSphere.dispose();
+      return wire;
+    }
+    return buildBallMeridianGeometry(sx, sy, sz);
+  }
+
+  if (solid.kind === 'ring') {
+    const lowTorus = new THREE.TorusGeometry(sx, sy * 1.01, isUnverified ? 10 : 12, isUnverified ? 28 : 36);
+    const out = isUnverified
+      ? new THREE.WireframeGeometry(lowTorus)
+      : new THREE.EdgesGeometry(lowTorus, 16);
+    lowTorus.dispose();
+    return out;
+  }
+
+  return new THREE.EdgesGeometry(mainGeo, 18);
+}
+
+function buildSceneHelpers(scene) {
+  if (!helperRoot) return;
+  disposeGroup(helperRoot);
+
+  // Subtle floor grid
+  floorGrid = new THREE.GridHelper(22, 24, 0x2c3f5c, 0x162133);
+  if (Array.isArray(floorGrid.material)) {
+    for (const mat of floorGrid.material) {
+      mat.transparent = true;
+      mat.opacity = 0.45;
+    }
+  } else {
+    floorGrid.material.transparent = true;
+    floorGrid.material.opacity = 0.45;
+  }
+  helperRoot.add(floorGrid);
+
+  // Dashed explode axis
+  const axisRaw = Array.isArray(scene.explodeAxis) && scene.explodeAxis.length === 3
+    ? scene.explodeAxis
+    : [0, 1, 0];
+  const axisVec = new THREE.Vector3(
+    Number(axisRaw[0]) || 0,
+    Number(axisRaw[1]) || 0,
+    Number(axisRaw[2]) || 0
+  );
+  if (axisVec.lengthSq() < 1e-6) axisVec.set(0, 1, 0);
+  axisVec.normalize();
+
+  const axisPoints = [
+    axisVec.clone().multiplyScalar(-5),
+    axisVec.clone().multiplyScalar(5),
+  ];
+  const axisGeo = new THREE.BufferGeometry().setFromPoints(axisPoints);
+  const axisMat = new THREE.LineDashedMaterial({
+    color: AXIS_HEX,
+    dashSize: 0.28,
+    gapSize: 0.18,
+    transparent: true,
+    opacity: 0.48,
+  });
+  explodeAxisLine = new THREE.Line(axisGeo, axisMat);
+  explodeAxisLine.computeLineDistances();
+  helperRoot.add(explodeAxisLine);
+
+  // Subtle cutaway section-plane indicator frame
+  const hasClippable = scene.solids.some((s) => Boolean(s.clippable));
+  const frameSize = 8.4;
+  const half = frameSize / 2;
+  const framePoints = [
+    new THREE.Vector3(-half, -half, 0),
+    new THREE.Vector3(half, -half, 0),
+    new THREE.Vector3(half, half, 0),
+    new THREE.Vector3(-half, half, 0),
+    new THREE.Vector3(-half, -half, 0),
+  ];
+  const frameGeo = new THREE.BufferGeometry().setFromPoints(framePoints);
+  const frameMat = new THREE.LineDashedMaterial({
+    color: AXIS_HEX,
+    dashSize: 0.35,
+    gapSize: 0.22,
+    transparent: true,
+    opacity: 0.24,
+  });
+  cutawayPlaneHelper = new THREE.Line(frameGeo, frameMat);
+  cutawayPlaneHelper.computeLineDistances();
+
+  const quat = new THREE.Quaternion().setFromUnitVectors(
+    new THREE.Vector3(0, 0, 1),
+    clipPlane.normal.clone().normalize()
+  );
+  cutawayPlaneHelper.quaternion.copy(quat);
+  cutawayPlaneHelper.position.copy(clipPlane.normal).multiplyScalar(-clipPlane.constant);
+  cutawayPlaneHelper.visible = Boolean(state.cutawayEnabled && hasClippable);
+  helperRoot.add(cutawayPlaneHelper);
+}
+
+function getSceneBounds() {
+  if (solidEntries.length === 0) {
+    return {
+      minY: -2,
+      maxY: 2,
+      center: new THREE.Vector3(0, 0, 0),
+      radius: 5,
+    };
+  }
+  const box = new THREE.Box3();
+  const pt = new THREE.Vector3();
+  for (const entry of solidEntries) {
+    const [wx, wy, wz] = entry.worldPos;
+    const sx = Number(entry.solid.size?.[0]) || 1;
+    const sy = Number(entry.solid.size?.[1]) || 1;
+    const sz = Number(entry.solid.size?.[2]) || 1;
+    const rx = entry.solid.kind === 'box' ? sx * 0.5 : sx;
+    const ry = entry.solid.kind === 'box' || entry.solid.kind === 'cyl' || entry.solid.kind === 'tube'
+      ? sy * 0.5
+      : (entry.solid.kind === 'ring' ? sx + sy : sy);
+    const rz = entry.solid.kind === 'box' ? sz * 0.5 : (entry.solid.kind === 'ring' ? sx + sy : sz);
+    box.expandByPoint(pt.set(wx - rx, wy - ry, wz - rz));
+    box.expandByPoint(pt.set(wx + rx, wy + ry, wz + rz));
+  }
+  const center = new THREE.Vector3();
+  const size = new THREE.Vector3();
+  box.getCenter(center);
+  box.getSize(size);
+  return {
+    minY: box.min.y,
+    maxY: box.max.y,
+    center,
+    radius: Math.max(3, size.length() * 0.5),
+  };
+}
+
+function updateHelperPositions(bounds) {
+  if (!state.scene || state.rendererMode !== 'webgl') return;
+  if (floorGrid) {
+    floorGrid.position.y = bounds.minY - 0.95;
+  }
+  if (explodeAxisLine) {
+    const axisRaw = Array.isArray(state.scene.explodeAxis) && state.scene.explodeAxis.length === 3
+      ? state.scene.explodeAxis
+      : [0, 1, 0];
+    const axisVec = new THREE.Vector3(
+      Number(axisRaw[0]) || 0,
+      Number(axisRaw[1]) || 0,
+      Number(axisRaw[2]) || 0
+    );
+    if (axisVec.lengthSq() < 1e-6) axisVec.set(0, 1, 0);
+    axisVec.normalize();
+
+    const span = Math.max(4.5, (bounds.maxY - bounds.minY) * 0.65 + 1.6);
+    const start = bounds.center.clone().addScaledVector(axisVec, -span);
+    const end = bounds.center.clone().addScaledVector(axisVec, span);
+    const posAttr = explodeAxisLine.geometry.getAttribute('position');
+    posAttr.setXYZ(0, start.x, start.y, start.z);
+    posAttr.setXYZ(1, end.x, end.y, end.z);
+    posAttr.needsUpdate = true;
+    explodeAxisLine.computeLineDistances();
+  }
+  if (cutawayPlaneHelper) {
+    const planePoint = clipPlane.normal.clone().multiplyScalar(-clipPlane.constant);
+    // Project bounds center onto the cutting plane so the helper frame stays centered on the cutaway
+    const distFromPlane = clipPlane.distanceToPoint(bounds.center);
+    cutawayPlaneHelper.position.copy(bounds.center).addScaledVector(clipPlane.normal, -distFromPlane);
+    if (!Number.isFinite(cutawayPlaneHelper.position.x)) {
+      cutawayPlaneHelper.position.copy(planePoint);
+    }
+  }
+}
+
+function updateExplodePositions() {
+  if (!state.scene) return;
+  const t = state.explodePct / 100;
+  const localT = Math.max(0, (t - 0.35) / 0.65);
+
+  for (const entry of solidEntries) {
+    const pos = entry.solid.position || [0, 0, 0];
+    const gOff = entry.group?.explodeOffset || [0, 0, 0];
+    const lOff = entry.solid.localExplodeOffset || [0, 0, 0];
+
+    const wx = Number(pos[0] || 0) + Number(gOff[0] || 0) * t + Number(lOff[0] || 0) * localT;
+    const wy = Number(pos[1] || 0) + Number(gOff[1] || 0) * t + Number(lOff[1] || 0) * localT;
+    const wz = Number(pos[2] || 0) + Number(gOff[2] || 0) * t + Number(lOff[2] || 0) * localT;
+
+    entry.worldPos = [wx, wy, wz];
+    if (entry.holder) {
+      entry.holder.position.set(wx, wy, wz);
+      entry.holder.updateMatrixWorld(true);
+    }
+  }
+
+  const bounds = getSceneBounds();
+  const isFloatingDock = window.innerWidth > 960;
+  const dockOffsetY = isFloatingDock ? -0.65 : 0;
+  state.orbit.target.set(bounds.center.x, bounds.center.y + dockOffsetY, bounds.center.z);
+  updateHelperPositions(bounds);
+  updateCameraFromOrbit();
+  renderFrame();
+}
+
+function applyCutawayClipping() {
+  syncCutawayButtonUI();
+  if (state.rendererMode === 'webgl' && renderer) {
+    renderer.localClippingEnabled = state.cutawayEnabled;
+    const hasClippable = solidEntries.some((entry) => Boolean(entry.solid.clippable));
+    for (const entry of solidEntries) {
+      if (entry.solid.clippable) {
+        const planes = state.cutawayEnabled ? [clipPlane] : [];
+        entry.material.clippingPlanes = planes;
+        entry.edgeMaterial.clippingPlanes = planes;
+        entry.material.needsUpdate = true;
+      }
+    }
+    if (cutawayPlaneHelper) {
+      cutawayPlaneHelper.visible = Boolean(state.cutawayEnabled && hasClippable);
+    }
+  }
+  renderFrame();
+}
+
+function applySelectionStyles() {
+  for (const entry of solidEntries) {
+    const isSelected = entry.solid.id === state.selectedSolidId;
+    const btn = layerButtonsById.get(entry.solid.id);
+    if (btn) {
+      btn.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
+      btn.classList.toggle('is-selected', isSelected);
+    }
+
+    if (entry.material && entry.edgeMaterial) {
+      if (isSelected) {
+        entry.material.emissive.setHex(SELECT_HEX);
+        entry.material.emissiveIntensity = entry.solid.role === 'shell' ? 0.3 : 0.48;
+        entry.edgeMaterial.color.setHex(SELECT_HEX);
+        entry.edgeMaterial.opacity = 1.0;
+      } else {
+        entry.material.emissive.copy(entry.baseColor);
+        entry.material.emissiveIntensity = entry.baseEmissiveIntensity;
+        entry.edgeMaterial.color.copy(entry.baseEdgeColor);
+        entry.edgeMaterial.opacity = entry.baseEdgeOpacity;
+      }
+    }
+  }
+  renderFrame();
+}
+
+function formatCreditLabel(scene) {
+  const cost = Number(scene?.creditCost ?? 0);
+  if (!Number.isFinite(cost) || cost <= 0) {
+    if (scene?.mode === 'ticker' || scene?.mode === 'protein') {
+      return '0 credits bundled';
+    }
+    return '0 credits keyless';
+  }
+  const unit = cost === 1 ? 'credit' : 'credits';
+  const provider = scene?.mode === 'repo' || scene?.mode === 'url' ? 'Firecrawl' : 'Alexandria';
+  return `${cost} ${unit} ${provider}`;
+}
+
+function renderReceipt(solidId) {
+  if (!state.scene) return;
+  const entry = solidEntries.find((item) => item.solid.id === solidId) || solidEntries[0];
+  if (!entry) return;
+
+  const { solid, group } = entry;
+  const receipt = Object.prototype.hasOwnProperty.call(state.scene.receipts || {}, solid.receiptId)
+    ? state.scene.receipts[solid.receiptId]
+    : null;
+
+  dom.receiptSolidSwatch.style.backgroundColor = isValidHexColor(solid.color) ? solid.color : '#f97316';
+  dom.receiptSolidLabel.textContent = solid.label || solid.id;
+
+  const groupLabel = group?.label ? ` - ${group.label}` : '';
+  dom.receiptSolidMeta.textContent = `${String(solid.role || 'layer').toUpperCase()} - ${String(solid.kind || 'box').toUpperCase()}${groupLabel}`;
+
+  const tier = receipt && EVIDENCE_TIERS.has(receipt.evidenceTier) && receipt.evidenceTier === solid.evidenceTier
+    ? receipt.evidenceTier
+    : 'unverified';
+  dom.receiptTier.classList.remove('is-verified', 'is-experimental', 'is-unverified');
+  if (tier === 'verified') {
+    dom.receiptTier.classList.add('is-verified');
+    dom.receiptTierText.textContent = 'Verified';
+  } else if (tier === 'experimental') {
+    dom.receiptTier.classList.add('is-experimental');
+    dom.receiptTierText.textContent = 'Experimental';
+  } else {
+    dom.receiptTier.classList.add('is-unverified');
+    dom.receiptTierText.textContent = 'No Evidence Tag - Unverified';
+  }
+
+  if (!receipt) {
+    dom.receiptTitle.textContent = solid.label || 'Missing Receipt';
+    dom.receiptSourceMeta.textContent = 'No matching receipt entry';
+    dom.receiptPath.textContent = '-';
+    dom.receiptQuote.textContent = 'No primary quote found for this solid.';
+    dom.receiptMetrics.replaceChildren();
+    dom.receiptMetricsSection.hidden = true;
+    dom.receiptObserved.textContent = '';
+    dom.receiptLink.hidden = true;
+    dom.receiptLink.removeAttribute('href');
+    return;
+  }
+
+  dom.receiptTitle.textContent = receipt.title || solid.label;
+  dom.receiptSourceMeta.textContent = [receipt.badge, receipt.sourceTool].filter(Boolean).join(' - ');
+  dom.receiptPath.textContent = receipt.sourcePath || '-';
+  dom.receiptQuote.textContent = receipt.verbatimQuote || 'No verbatim quote provided.';
+
+  const metrics = Array.isArray(receipt.metrics) ? receipt.metrics : [];
+  const metricNodes = [];
+  for (const metric of metrics) {
+    if (!metric || typeof metric !== 'object') continue;
+    const item = document.createElement('div');
+    item.className = 'metric-item';
+    const dt = document.createElement('dt');
+    dt.textContent = String(metric.label ?? '');
+    const dd = document.createElement('dd');
+    dd.textContent = String(metric.value ?? '');
+    item.append(dt, dd);
+    metricNodes.push(item);
+  }
+  dom.receiptMetrics.replaceChildren(...metricNodes);
+  dom.receiptMetricsSection.hidden = metricNodes.length === 0;
+
+  dom.receiptObserved.textContent = receipt.observedAt ? `Observed ${receipt.observedAt}` : '';
+
+  if (isSafeHttpsUrl(receipt.sourceUrl)) {
+    dom.receiptLink.href = receipt.sourceUrl;
+    dom.receiptLink.hidden = false;
+    dom.receiptLink.textContent = 'Open Primary Source ->';
+  } else {
+    dom.receiptLink.hidden = true;
+    dom.receiptLink.removeAttribute('href');
+  }
+}
+
+function selectSolid(solidId, { scrollButtonIntoView = false } = {}) {
+  const entry = solidEntries.find((item) => item.solid.id === solidId);
+  if (!entry) return;
+  state.selectedSolidId = entry.solid.id;
+  applySelectionStyles();
+  renderReceipt(entry.solid.id);
+
+  if (scrollButtonIntoView) {
+    const btn = layerButtonsById.get(entry.solid.id);
+    if (btn && typeof btn.scrollIntoView === 'function') {
+      btn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+  }
+}
+
+function buildLayerStrip(scene) {
+  layerButtonsById = new Map();
+  const groupOrder = new Map();
+  for (const group of scene.groups || []) {
+    groupOrder.set(group.id, Number(group.order) || 0);
+  }
+
+  const orderedSolids = [...scene.solids].sort((a, b) => {
+    const ga = groupOrder.get(a.groupId) ?? 0;
+    const gb = groupOrder.get(b.groupId) ?? 0;
+    if (ga !== gb) return ga - gb;
+    if (a.role === 'shell' && b.role !== 'shell') return -1;
+    if (b.role === 'shell' && a.role !== 'shell') return 1;
+    return 0;
+  });
+
+  const nodes = [];
+  for (const solid of orderedSolids) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'layer-btn';
+    if (solid.evidenceTier === 'unverified') {
+      btn.classList.add('is-unverified');
+    }
+    btn.dataset.solidId = solid.id;
+    btn.dataset.role = solid.role || 'layer';
+    btn.setAttribute('aria-pressed', 'false');
+
+    const dot = document.createElement('span');
+    dot.className = 'layer-dot';
+    dot.setAttribute('aria-hidden', 'true');
+    dot.style.backgroundColor = isValidHexColor(solid.color) ? solid.color : '#38bdf8';
+
+    const labelSpan = document.createElement('span');
+    labelSpan.textContent = solid.label || solid.id;
+
+    btn.append(dot, labelSpan);
+    btn.addEventListener('click', () => {
+      selectSolid(solid.id);
+    });
+
+    layerButtonsById.set(solid.id, btn);
+    nodes.push(btn);
+  }
+
+  dom.layerStrip.replaceChildren(...nodes);
+}
+
+function chooseInitialSolid(scene) {
+  const solids = scene?.solids || [];
+  if (solids.length === 0) return null;
+  const firstCore = solids.find((s) => s.role === 'core');
+  if (firstCore) return firstCore.id;
+  const firstLayer = solids.find((s) => s.role === 'layer');
+  if (firstLayer) return firstLayer.id;
+  return solids[0].id;
+}
+
+function resetCameraForScene(scene) {
+  const cam = scene?.camera || {};
+  const az = Number.isFinite(Number(cam.azimuthDeg)) ? Number(cam.azimuthDeg) : 38;
+  const el = Number.isFinite(Number(cam.elevationDeg)) ? Number(cam.elevationDeg) : 26;
+  const baseDistance = Number.isFinite(Number(cam.distance)) ? Number(cam.distance) : 13.5;
+
+  const bounds = getSceneBounds();
+  const width = Math.max(1, activeCanvas.clientWidth || 800);
+  const height = Math.max(1, activeCanvas.clientHeight || 500);
+  const aspect = width / height;
+  const narrowBoost = aspect < 1 ? Math.min(1.45, 1 / Math.sqrt(aspect)) : 1;
+  const isFloatingDock = window.innerWidth > 960;
+  const dockOffsetY = isFloatingDock ? -0.65 : 0;
+
+  state.orbit.azimuth = THREE.MathUtils.degToRad(az);
+  state.orbit.elevation = clamp(THREE.MathUtils.degToRad(el), -1.35, 1.35);
+  state.orbit.distance = clamp(Math.max(baseDistance * 1.12, bounds.radius * 2.42) * narrowBoost, 5, 36);
+  state.orbit.target.set(bounds.center.x, bounds.center.y + dockOffsetY, bounds.center.z);
+  updateCameraFromOrbit();
+  renderFrame();
+}
+
+function updateCameraFromOrbit() {
+  if (!camera) return;
+  const { azimuth, elevation, distance, target } = state.orbit;
+  const cosEl = Math.cos(elevation);
+  const x = target.x + distance * cosEl * Math.sin(azimuth);
+  const y = target.y + distance * Math.sin(elevation);
+  const z = target.z + distance * cosEl * Math.cos(azimuth);
+  camera.position.set(x, y, z);
+  camera.lookAt(target);
+  camera.updateMatrixWorld(true);
+}
+
+function loadScene(scene) {
+  const integrity = validateSceneIntegrity(scene);
+  if (!integrity.ok) {
+    dom.verificationStatus.classList.add('is-error');
+    dom.verificationStatusText.textContent = 'Scene rejected - verification failed';
+    showBanner(`Rejected invalid CutawayScene: ${integrity.error}`, 'error');
+    return false;
+  }
+
+  state.scene = scene;
+  const mappedPreset = PRESET_SCENE_ID_MAP[scene.id] || null;
+  syncPresetButtonsUI(mappedPreset);
+
+  // Update header, page title, and status metadata strictly via textContent
+  const sceneTitle = scene.title || 'Untitled Cutaway';
+  dom.sceneTitle.textContent = sceneTitle;
+  dom.sceneSubtitle.textContent = scene.subtitle || '';
+  document.title = `${sceneTitle} | OpenCutaway`;
+
+  const modeLabel = String(scene.mode || 'scene').toUpperCase();
+  dom.stageTelemetry.textContent = `${modeLabel} - ${scene.solids.length} SOLIDS`;
+  dom.receiptCredits.textContent = formatCreditLabel(scene);
+
+  dom.verificationStatus.classList.remove('is-experimental', 'is-error');
+  const hasExperimental = scene.solids.some((s) => s.evidenceTier === 'experimental');
+  if (hasExperimental && !scene.solids.some((s) => s.evidenceTier === 'verified')) {
+    dom.verificationStatus.classList.add('is-experimental');
+  }
+  dom.verificationStatusText.textContent = scene.verificationBadge || 'Verified primary source';
+
+  // Configure clipping plane
+  const planeSpec = scene.cutawayPlane || { normal: [0, 0, -1], constant: 0.15 };
+  const nArr = Array.isArray(planeSpec.normal) && planeSpec.normal.length === 3
+    ? planeSpec.normal
+    : [0, 0, -1];
+  const normalVec = new THREE.Vector3(
+    Number(nArr[0]) || 0,
+    Number(nArr[1]) || 0,
+    Number(nArr[2]) || 0
+  );
+  if (normalVec.lengthSq() < 1e-6) normalVec.set(0, 0, -1);
+  normalVec.normalize();
+  const constant = Number.isFinite(Number(planeSpec.constant)) ? Number(planeSpec.constant) : 0.15;
+  clipPlane = new THREE.Plane(normalVec, constant);
+
+  // Build group lookup
+  const groupById = new Map();
+  for (const group of scene.groups || []) {
+    groupById.set(group.id, group);
+  }
+
+  // Clear previous 3D meshes
+  if (modelRoot) {
+    disposeGroup(modelRoot);
+  }
+  solidEntries = [];
+
+  for (const solid of scene.solids) {
+    const group = groupById.get(solid.groupId) || { id: solid.groupId, label: solid.groupId, explodeOffset: [0, 0, 0] };
+    const safeHex = isValidHexColor(solid.color) ? solid.color : '#38bdf8';
+
+    if (state.rendererMode === 'webgl' && modelRoot) {
+      const holder = new THREE.Group();
+      const rot = Array.isArray(solid.rotationDeg) && solid.rotationDeg.length === 3 ? solid.rotationDeg : [0, 0, 0];
+      holder.rotation.set(
+        THREE.MathUtils.degToRad(Number(rot[0]) || 0),
+        THREE.MathUtils.degToRad(Number(rot[1]) || 0),
+        THREE.MathUtils.degToRad(Number(rot[2]) || 0)
+      );
+
+      const geometry = buildSolidGeometry(solid);
+      const baseColor = new THREE.Color(safeHex);
+      const opacity = clamp(Number(solid.opacity ?? 0.85), 0.12, 1.0);
+      const isTranslucent = opacity < 0.96;
+      const isClippable = Boolean(solid.clippable);
+      const isUnverified = solid.evidenceTier === 'unverified';
+      const baseEmissiveIntensity = solid.role === 'core' ? 0.24 : (solid.role === 'shell' ? 0.08 : 0.13);
+
+      const material = new THREE.MeshStandardMaterial({
+        color: baseColor,
+        roughness: solid.role === 'shell' ? 0.28 : 0.36,
+        metalness: solid.role === 'core' ? 0.24 : 0.14,
+        transparent: isTranslucent,
+        opacity,
+        depthWrite: !isTranslucent,
+        side: (isClippable || solid.kind === 'tube' || isTranslucent) ? THREE.DoubleSide : THREE.FrontSide,
+        emissive: baseColor.clone(),
+        emissiveIntensity: baseEmissiveIntensity,
+        clippingPlanes: (isClippable && state.cutawayEnabled) ? [clipPlane] : [],
+        clipShadows: isClippable,
+      });
+
+      const mesh = new THREE.Mesh(geometry, material);
+      mesh.userData.solidId = solid.id;
+      mesh.renderOrder = solid.role === 'core' ? 1 : (isTranslucent ? 3 : 2);
+      holder.add(mesh);
+
+      const edgeGeo = buildEdgeGeometry(solid, geometry);
+      const baseEdgeColor = isUnverified
+        ? new THREE.Color(UNVERIFIED_HEX)
+        : baseColor.clone().lerp(new THREE.Color(0xffffff), 0.38);
+      const baseEdgeOpacity = isUnverified ? 0.92 : (solid.role === 'shell' ? 0.56 : 0.74);
+
+      const edgeMaterial = isUnverified
+        ? new THREE.LineDashedMaterial({
+            color: baseEdgeColor.clone(),
+            dashSize: 0.22,
+            gapSize: 0.14,
+            transparent: true,
+            opacity: baseEdgeOpacity,
+            clippingPlanes: (isClippable && state.cutawayEnabled) ? [clipPlane] : [],
+          })
+        : new THREE.LineBasicMaterial({
+            color: baseEdgeColor.clone(),
+            transparent: true,
+            opacity: baseEdgeOpacity,
+            clippingPlanes: (isClippable && state.cutawayEnabled) ? [clipPlane] : [],
+          });
+
+      const edgeLines = new THREE.LineSegments(edgeGeo, edgeMaterial);
+      if (isUnverified) {
+        edgeLines.computeLineDistances();
+      }
+      edgeLines.renderOrder = mesh.renderOrder + 1;
+      holder.add(edgeLines);
+
+      modelRoot.add(holder);
+      solidEntries.push({
+        solid,
+        group,
+        holder,
+        mesh,
+        material,
+        edgeLines,
+        edgeMaterial,
+        baseColor,
+        baseEdgeColor,
+        baseEdgeOpacity,
+        baseEmissiveIntensity,
+        worldPos: [...(solid.position || [0, 0, 0])],
+        screenBounds: null,
+      });
+    } else {
+      solidEntries.push({
+        solid,
+        group,
+        holder: null,
+        mesh: null,
+        material: null,
+        edgeLines: null,
+        edgeMaterial: null,
+        baseColor: new THREE.Color(safeHex),
+        baseEdgeColor: new THREE.Color(solid.evidenceTier === 'unverified' ? UNVERIFIED_HEX : safeHex),
+        baseEdgeOpacity: 0.85,
+        baseEmissiveIntensity: 0.15,
+        worldPos: [...(solid.position || [0, 0, 0])],
+        screenBounds: null,
+      });
+    }
+  }
+
+  if (state.rendererMode === 'webgl') {
+    buildSceneHelpers(scene);
+  }
+
+  buildLayerStrip(scene);
+  updateExplodePositions();
+  resetCameraForScene(scene);
+  applyCutawayClipping();
+
+  const initialId = chooseInitialSolid(scene);
+  if (initialId) {
+    selectSolid(initialId);
+  }
+}
+
+function projectPoint2D(wx, wy, wz, width, height) {
+  const { azimuth, elevation, distance, target } = state.orbit;
+  const rx = wx - target.x;
+  const ry = wy - target.y;
+  const rz = wz - target.z;
+
+  const cosAz = Math.cos(-azimuth);
+  const sinAz = Math.sin(-azimuth);
+  const x1 = rx * cosAz - rz * sinAz;
+  const z1 = rx * sinAz + rz * cosAz;
+
+  const cosEl = Math.cos(elevation);
+  const sinEl = Math.sin(elevation);
+  const y2 = ry * cosEl - z1 * sinEl;
+  const z2 = ry * sinEl + z1 * cosEl;
+
+  const camDist = Math.max(4, distance);
+  const depth = Math.max(1.5, camDist - z2);
+  const focal = Math.min(width, height) * 0.92;
+  const scale = focal / depth;
+
+  return {
+    x: width * 0.5 + x1 * scale,
+    y: height * 0.52 - y2 * scale,
+    depth: z2,
+    scale,
+  };
+}
+
+function renderCanvas2D() {
+  if (!ctx2d || !activeCanvas) return;
+  const width = Math.max(1, Math.floor(activeCanvas.clientWidth || activeCanvas.width));
+  const height = Math.max(1, Math.floor(activeCanvas.clientHeight || activeCanvas.height));
+  ctx2d.clearRect(0, 0, width, height);
+
+  // Subtle floor grid perspective ring
+  ctx2d.save();
+  ctx2d.strokeStyle = 'rgba(56, 189, 248, 0.16)';
+  ctx2d.lineWidth = 1;
+  const gridY = getSceneBounds().minY - 0.9;
+  for (let i = -4; i <= 4; i++) {
+    const a = projectPoint2D(i * 1.4, gridY, -5.6, width, height);
+    const b = projectPoint2D(i * 1.4, gridY, 5.6, width, height);
+    ctx2d.beginPath();
+    ctx2d.moveTo(a.x, a.y);
+    ctx2d.lineTo(b.x, b.y);
+    ctx2d.stroke();
+
+    const c = projectPoint2D(-5.6, gridY, i * 1.4, width, height);
+    const d = projectPoint2D(5.6, gridY, i * 1.4, width, height);
+    ctx2d.beginPath();
+    ctx2d.moveTo(c.x, c.y);
+    ctx2d.lineTo(d.x, d.y);
+    ctx2d.stroke();
+  }
+
+  // Dashed explode axis
+  const axisTop = projectPoint2D(0, getSceneBounds().maxY + 1.4, 0, width, height);
+  const axisBot = projectPoint2D(0, gridY, 0, width, height);
+  ctx2d.setLineDash([6, 5]);
+  ctx2d.strokeStyle = 'rgba(56, 189, 248, 0.45)';
+  ctx2d.beginPath();
+  ctx2d.moveTo(axisBot.x, axisBot.y);
+  ctx2d.lineTo(axisTop.x, axisTop.y);
+  ctx2d.stroke();
+  ctx2d.setLineDash([]);
+  ctx2d.restore();
+
+  // Sort solids back-to-front (cores rendered cleanly inside translucent shells)
+  const projected = solidEntries.map((entry) => {
+    const p = projectPoint2D(entry.worldPos[0], entry.worldPos[1], entry.worldPos[2], width, height);
+    return { entry, p };
+  });
+  projected.sort((a, b) => a.p.depth - b.p.depth);
+
+  for (const { entry, p } of projected) {
+    const { solid } = entry;
+    const sx = Math.max(0.2, Number(solid.size?.[0]) || 1);
+    const sy = Math.max(0.2, Number(solid.size?.[1]) || 1);
+    const sz = Math.max(0.2, Number(solid.size?.[2]) || 1);
+
+    const wPx = Math.max(22, (solid.kind === 'box' ? sx : sx * 1.7) * p.scale * 0.72);
+    const hPx = Math.max(18, (solid.kind === 'ring' ? sx * 1.3 : sy) * p.scale * 0.68);
+    const isSelected = solid.id === state.selectedSolidId;
+    const isUnverified = solid.evidenceTier === 'unverified';
+    const safeColor = isValidHexColor(solid.color) ? solid.color : '#38bdf8';
+    const isSliced = Boolean(solid.clippable && state.cutawayEnabled);
+
+    entry.screenBounds = {
+      x: p.x - wPx * 0.5,
+      y: p.y - hPx * 0.5,
+      w: wPx,
+      h: hPx,
+      cx: p.x,
+      cy: p.y,
+    };
+
+    ctx2d.save();
+    ctx2d.globalAlpha = clamp(Number(solid.opacity ?? 0.8), 0.2, 0.96);
+    ctx2d.fillStyle = safeColor;
+    ctx2d.strokeStyle = isSelected ? '#f97316' : (isUnverified ? '#f59e0b' : '#cbd5e1');
+    ctx2d.lineWidth = isSelected ? 3 : 1.5;
+    if (isUnverified && !isSelected) {
+      ctx2d.setLineDash([6, 4]);
+    }
+
+    if (solid.kind === 'ball' || solid.kind === 'ring') {
+      ctx2d.beginPath();
+      if (isSliced) {
+        ctx2d.ellipse(p.x, p.y, wPx * 0.5, hPx * 0.5, 0, Math.PI * 0.15, Math.PI * 1.85);
+      } else {
+        ctx2d.ellipse(p.x, p.y, wPx * 0.5, hPx * 0.5, 0, 0, Math.PI * 2);
+      }
+      if (solid.kind === 'ring') {
+        ctx2d.lineWidth = Math.max(4, sy * p.scale * 0.35);
+        ctx2d.stroke();
+      } else {
+        ctx2d.fill();
+        ctx2d.stroke();
+      }
+    } else {
+      const left = p.x - wPx * 0.5;
+      const top = p.y - hPx * 0.5;
+      const drawWidth = isSliced ? wPx * 0.72 : wPx;
+      ctx2d.beginPath();
+      if (typeof ctx2d.roundRect === 'function') {
+        ctx2d.roundRect(left, top, drawWidth, hPx, solid.kind === 'cyl' || solid.kind === 'tube' ? 12 : 4);
+      } else {
+        ctx2d.rect(left, top, drawWidth, hPx);
+      }
+      ctx2d.fill();
+      ctx2d.stroke();
+    }
+
+    // Crisp label caption in fallback mode
+    ctx2d.setLineDash([]);
+    ctx2d.globalAlpha = 0.95;
+    ctx2d.font = '600 12px ui-sans-serif, system-ui, sans-serif';
+    ctx2d.fillStyle = isSelected ? '#fed7aa' : '#e5ecf6';
+    ctx2d.textAlign = 'center';
+    ctx2d.fillText(solid.label || solid.id, p.x, p.y + 4);
+    ctx2d.restore();
+  }
+}
+
+function renderFrame() {
+  if (state.rendererMode === 'webgl' && renderer && threeScene && camera) {
+    renderer.render(threeScene, camera);
+  } else if (state.rendererMode === 'canvas2d') {
+    renderCanvas2D();
+  }
+}
+
+function scheduleRender() {
+  if (rafPending) return;
+  rafPending = true;
+  window.requestAnimationFrame(() => {
+    rafPending = false;
+    renderFrame();
+  });
+}
+
+function resizeViewport() {
+  if (!activeCanvas) return;
+  const width = Math.max(1, Math.floor(activeCanvas.clientWidth));
+  const height = Math.max(1, Math.floor(activeCanvas.clientHeight));
+
+  if (state.rendererMode === 'webgl' && renderer && camera) {
+    renderer.setSize(width, height, false);
+    camera.aspect = width / height;
+    camera.updateProjectionMatrix();
+  } else {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    activeCanvas.width = Math.floor(width * dpr);
+    activeCanvas.height = Math.floor(height * dpr);
+    if (ctx2d) {
+      ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+  }
+  renderFrame();
+}
+
+function pickSolidAtClientPoint(clientX, clientY) {
+  if (!activeCanvas || solidEntries.length === 0) return;
+  const rect = activeCanvas.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return;
+
+  if (state.rendererMode === 'webgl' && camera) {
+    pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+    pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+    raycaster.setFromCamera(pointerNdc, camera);
+
+    const meshes = solidEntries.map((entry) => entry.mesh).filter(Boolean);
+    const rawHits = raycaster.intersectObjects(meshes, false);
+    if (rawHits.length === 0) return;
+
+    const entryById = new Map(solidEntries.map((e) => [e.solid.id, e]));
+    // Discard hits on clipped-away portions of clippable shells when cutaway plane is ON
+    const validHits = rawHits.filter((hit) => {
+      const entry = entryById.get(hit.object.userData.solidId);
+      if (!entry) return false;
+      if (state.cutawayEnabled && entry.solid.clippable) {
+        return clipPlane.distanceToPoint(hit.point) >= -0.001;
+      }
+      return true;
+    });
+
+    if (validHits.length === 0) return;
+
+    // Prefer an inner core when clicking through a translucent outer shell
+    const firstEntry = entryById.get(validHits[0].object.userData.solidId);
+    let chosenHit = validHits[0];
+    if (firstEntry && firstEntry.solid.role === 'shell' && Number(firstEntry.solid.opacity ?? 1) < 0.72) {
+      const coreHit = validHits.find((h) => entryById.get(h.object.userData.solidId)?.solid.role === 'core');
+      if (coreHit) {
+        chosenHit = coreHit;
+      }
+    }
+
+    const solidId = chosenHit.object.userData.solidId;
+    if (solidId) {
+      selectSolid(solidId, { scrollButtonIntoView: true });
+    }
+    return;
+  }
+
+  // Canvas2D hit testing (top-most matching bounds, preferring cores)
+  const localX = clientX - rect.left;
+  const localY = clientY - rect.top;
+  const hits = solidEntries.filter((entry) => {
+    const b = entry.screenBounds;
+    return b && localX >= b.x && localX <= b.x + b.w && localY >= b.y && localY <= b.y + b.h;
+  });
+  if (hits.length === 0) return;
+  const preferred = hits.find((entry) => entry.solid.role === 'core') || hits[hits.length - 1];
+  selectSolid(preferred.solid.id, { scrollButtonIntoView: true });
+}
+
+const boundCanvases = new WeakSet();
+
+function bindCanvasPointerEvents(canvasEl) {
+  if (!canvasEl || boundCanvases.has(canvasEl)) return;
+  boundCanvases.add(canvasEl);
+
+  let isDragging = false;
+  let activePointerId = null;
+  let lastX = 0;
+  let lastY = 0;
+  let totalMoved = 0;
+
+  canvasEl.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0 && event.pointerType === 'mouse') return;
+    isDragging = true;
+    activePointerId = event.pointerId;
+    lastX = event.clientX;
+    lastY = event.clientY;
+    totalMoved = 0;
+    try {
+      canvasEl.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore synthetic events without active pointer capture
+    }
+  });
+
+  canvasEl.addEventListener('pointermove', (event) => {
+    if (!isDragging || event.pointerId !== activePointerId) return;
+    const dx = event.clientX - lastX;
+    const dy = event.clientY - lastY;
+    lastX = event.clientX;
+    lastY = event.clientY;
+    totalMoved += Math.hypot(dx, dy);
+
+    state.orbit.azimuth -= dx * 0.008;
+    state.orbit.elevation = clamp(state.orbit.elevation + dy * 0.007, -1.35, 1.35);
+    updateCameraFromOrbit();
+    scheduleRender();
+  });
+
+  function endDrag(event, allowPick) {
+    if (!isDragging || event.pointerId !== activePointerId) return;
+    isDragging = false;
+    try {
+      canvasEl.releasePointerCapture(event.pointerId);
+    } catch {
+      // Ignore
+    }
+    activePointerId = null;
+    if (allowPick && totalMoved < 6) {
+      pickSolidAtClientPoint(event.clientX, event.clientY);
+    }
+  }
+
+  canvasEl.addEventListener('pointerup', (event) => endDrag(event, true));
+  canvasEl.addEventListener('pointercancel', (event) => endDrag(event, false));
+
+  canvasEl.addEventListener('wheel', (event) => {
+    event.preventDefault();
+    const factor = event.deltaY > 0 ? 1.08 : 0.92;
+    state.orbit.distance = clamp(state.orbit.distance * factor, 4.5, 38);
+    updateCameraFromOrbit();
+    scheduleRender();
+  }, { passive: false });
+}
+
+function unwrapScenePayload(payload) {
+  if (!payload || typeof payload !== 'object') {
+    return { scene: null, error: 'Response payload is not a JSON object.' };
+  }
+  const candidate = payload.scene && typeof payload.scene === 'object' ? payload.scene : payload;
+  const integrity = validateSceneIntegrity(candidate);
+  if (!integrity.ok) {
+    return { scene: null, error: integrity.error };
+  }
+  return { scene: candidate, error: null };
+}
+
+async function fetchPresetScene(presetId) {
+  const safeId = encodeURIComponent(presetId);
+  const apiUrl = `/api/presets/${safeId}`;
+  const staticUrl = `./presets/${safeId}.json`;
+
+  let apiUnavailable = false;
+  let apiError = null;
+
+  try {
+    const response = await fetch(apiUrl, { headers: { Accept: 'application/json' } });
+    if (response.ok) {
+      const payload = await response.json();
+      const { scene, error } = unwrapScenePayload(payload);
+      if (!scene) {
+        throw new Error(`Preset failed client integrity check: ${error}`);
+      }
+      return scene;
+    }
+
+    // Explicit API rejections (5xx, 400, 422, or any non-404 status) MUST NOT fall back to raw static JSON
+    if (response.status === 404) {
+      apiUnavailable = true;
+      apiError = new Error(`Preset endpoint returned 404 for "${presetId}".`);
+    } else {
+      let detail = '';
+      try {
+        const errPayload = await response.json();
+        if (errPayload && typeof errPayload.error === 'string' && errPayload.error.trim()) {
+          detail = `: ${errPayload.error.trim()}`;
+        }
+      } catch {
+        // Ignore non-JSON error body
+      }
+      throw new Error(`Preset validation failed on API (${response.status})${detail}`);
+    }
+  } catch (err) {
+    // Only fall back to static JSON on true network failure (TypeError from fetch) when API host is absent
+    if (err instanceof TypeError) {
+      apiUnavailable = true;
+      apiError = err;
+    } else {
+      throw err;
+    }
+  }
+
+  if (!apiUnavailable) {
+    throw apiError || new Error(`Could not load preset "${presetId}".`);
+  }
+
+  // Static-only fallback (still gated by strict client-side validateSceneIntegrity)
+  const staticRes = await fetch(staticUrl, { headers: { Accept: 'application/json' } });
+  if (!staticRes.ok) {
+    throw new Error(`Could not load preset "${presetId}" (${staticRes.status}).`);
+  }
+  const staticPayload = await staticRes.json();
+  const { scene, error } = unwrapScenePayload(staticPayload);
+  if (!scene) {
+    throw new Error(`Static preset failed integrity check: ${error}`);
+  }
+  return scene;
+}
+
+async function handlePresetSwitch(presetId) {
+  const token = ++loadRequestToken;
+  syncPresetButtonsUI(presetId);
+  showBanner('');
+  try {
+    const scene = await fetchPresetScene(presetId);
+    if (token !== loadRequestToken) return;
+    loadScene(scene);
+  } catch (err) {
+    if (token !== loadRequestToken) return;
+    syncPresetButtonsUI(state.scene ? PRESET_SCENE_ID_MAP[state.scene.id] || null : null);
+    dom.verificationStatus.classList.add('is-error');
+    dom.verificationStatusText.textContent = 'Preset load error';
+    showBanner(err instanceof Error ? err.message : 'Unable to load preset scene.', 'error');
+  }
+}
+
+async function handleTargetSubmit(event) {
+  event.preventDefault();
+  if (state.isSubmitting) return;
+
+  const target = dom.targetInput.value.trim();
+  if (!target) {
+    showBanner('Enter a public GitHub or docs HTTPS URL, NVDA, or TP53 to inspect.', 'warning');
+    dom.targetInput.focus();
+    return;
+  }
+
+  const normalizedTarget = getNormalizedTargetCandidate(target);
+  if (target.length > MAX_TARGET_LENGTH || normalizedTarget.length > MAX_TARGET_LENGTH) {
+    const measured = Math.max(target.length, normalizedTarget.length);
+    const label = target.length > MAX_TARGET_LENGTH ? 'Target' : 'Normalized target URL';
+    showBanner(
+      `${label} is ${measured} characters (maximum ${MAX_TARGET_LENGTH}). Shorten the URL or use a canonical path instead of truncating.`,
+      'error'
+    );
+    dom.targetInput.focus();
+    return;
+  }
+
+  const token = ++loadRequestToken;
+  state.isSubmitting = true;
+  dom.inspectBtn.setAttribute('aria-disabled', 'true');
+  dom.inspectBtn.textContent = 'Inspecting...';
+  showBanner(`Inspecting "${target}" against primary sources...`, 'info');
+
+  try {
+    const headers = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    };
+    if (sessionFirecrawlKey) {
+      headers['X-Firecrawl-Key'] = sessionFirecrawlKey;
+    }
+
+    const response = await fetch('/api/cutaway', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ target }),
+    });
+
+    let payload = null;
+    try {
+      payload = await response.json();
+    } catch {
+      payload = null;
+    }
+
+    if (token !== loadRequestToken) return;
+
+    if (!response.ok) {
+      const errorMsg = payload?.error || `Request failed with status ${response.status}.`;
+      const hintMsg = payload?.hint ? ` ${payload.hint}` : '';
+      showBanner(`${errorMsg}${hintMsg}`, response.status === 422 ? 'warning' : 'error');
+      return;
+    }
+
+    const { scene, error: integrityError } = unwrapScenePayload(payload);
+    if (!scene) {
+      dom.verificationStatus.classList.add('is-error');
+      dom.verificationStatusText.textContent = 'Scene rejected - verification failed';
+      showBanner(`Rejected invalid CutawayScene: ${integrityError}`, 'error');
+      return;
+    }
+
+    showBanner('');
+    loadScene(scene);
+  } catch (err) {
+    if (token !== loadRequestToken) return;
+    showBanner(
+      err instanceof Error ? `Network error: ${err.message}` : 'Network error while inspecting target.',
+      'error'
+    );
+  } finally {
+    state.isSubmitting = false;
+    dom.inspectBtn.removeAttribute('aria-disabled');
+    dom.inspectBtn.textContent = 'Inspect';
+  }
+}
+
+function wireControls() {
+  // Preset quick-switch buttons
+  for (const btn of dom.presetButtons) {
+    btn.addEventListener('click', () => {
+      const presetId = btn.dataset.preset;
+      if (presetId) {
+        handlePresetSwitch(presetId);
+      }
+    });
+  }
+
+  // Target inspection form
+  dom.targetForm.addEventListener('submit', handleTargetSubmit);
+
+  // Explode slider
+  function onSliderInput() {
+    state.explodePct = syncExplodeSliderUI(dom.explodeSlider.value);
+    updateExplodePositions();
+  }
+  dom.explodeSlider.addEventListener('input', onSliderInput);
+  dom.explodeSlider.addEventListener('change', onSliderInput);
+
+  // Cutaway Plane toggle
+  dom.cutawayToggle.addEventListener('click', () => {
+    state.cutawayEnabled = !state.cutawayEnabled;
+    applyCutawayClipping();
+  });
+
+  // Reset View
+  dom.resetViewBtn.addEventListener('click', () => {
+    if (state.scene) {
+      resetCameraForScene(state.scene);
+    }
+  });
+
+  // Optional in-memory Firecrawl API key drawer
+  dom.firecrawlKeyInput.addEventListener('input', () => {
+    sessionFirecrawlKey = dom.firecrawlKeyInput.value.trim();
+    dom.keyStatus.textContent = sessionFirecrawlKey
+      ? 'Session key active (in memory only, sent via X-Firecrawl-Key).'
+      : 'Keyless mode active (0 credits for public URLs).';
+  });
+
+  dom.clearKeyBtn.addEventListener('click', () => {
+    sessionFirecrawlKey = '';
+    dom.firecrawlKeyInput.value = '';
+    dom.keyStatus.textContent = 'Keyless mode active (0 credits for public URLs).';
+  });
+
+  // Responsive viewport resize handling
+  if (typeof ResizeObserver === 'function') {
+    const observer = new ResizeObserver(() => {
+      resizeViewport();
+    });
+    observer.observe(dom.viewportWrap);
+  }
+  window.addEventListener('resize', resizeViewport);
+}
+
+// Deterministic Playwright verification state hook
+Object.defineProperty(window, '__OPENCUTAWAY_STATE__', {
+  configurable: true,
+  enumerable: true,
+  get() {
+    const solidWorldPositions = {};
+    for (const entry of solidEntries) {
+      const x = entry.holder ? entry.holder.position.x : entry.worldPos[0];
+      const y = entry.holder ? entry.holder.position.y : entry.worldPos[1];
+      const z = entry.holder ? entry.holder.position.z : entry.worldPos[2];
+      solidWorldPositions[entry.solid.id] = [
+        Number(x.toFixed(4)),
+        Number(y.toFixed(4)),
+        Number(z.toFixed(4)),
+      ];
+    }
+    return {
+      sceneId: state.scene ? state.scene.id : null,
+      mode: state.scene ? state.scene.mode : null,
+      solidCount: solidEntries.length,
+      selectedSolidId: state.selectedSolidId,
+      explodePct: state.explodePct,
+      cutawayEnabled: state.cutawayEnabled,
+      rendererMode: state.rendererMode,
+      solidWorldPositions,
+    };
+  },
+});
+
+// Boot studio
+syncExplodeSliderUI(DEFAULT_EXPLODE_PCT);
+syncCutawayButtonUI();
+initRenderer();
+wireControls();
+handlePresetSwitch(DEFAULT_PRESET_ID);

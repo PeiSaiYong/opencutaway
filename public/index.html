@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>OpenCutaway - Zero-Hallucination 3D Cutaway Studio</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <a href="#scene-title" class="skip-link visually-hidden">Skip to cutaway studio</a>
+
+  <header class="studio-header">
+    <div class="brand-lockup">
+      <svg class="brand-mark" viewBox="0 0 32 32" width="28" height="28" aria-hidden="true" focusable="false">
+        <polygon points="16,3 28,9.5 28,22.5 16,29 4,22.5 4,9.5" fill="none" stroke="#38bdf8" stroke-width="1.8" stroke-linejoin="round"/>
+        <polyline points="4,9.5 16,16 28,9.5" fill="none" stroke="#38bdf8" stroke-width="1.5" stroke-linejoin="round" stroke-opacity="0.7"/>
+        <line x1="16" y1="16" x2="16" y2="29" stroke="#38bdf8" stroke-width="1.5" stroke-opacity="0.7"/>
+        <polygon points="16,10 22,13.2 22,19.4 16,22.6 10,19.4 10,13.2" fill="#f97316" fill-opacity="0.28" stroke="#f97316" stroke-width="1.7" stroke-linejoin="round"/>
+        <line x1="16" y1="10" x2="16" y2="22.6" stroke="#f97316" stroke-width="1.2" stroke-opacity="0.8"/>
+      </svg>
+      <span class="brand-title">OpenCutaway</span>
+    </div>
+
+    <div class="header-center">
+      <form id="target-form" class="target-form" novalidate>
+        <label for="target-input" class="visually-hidden">Target GitHub URL, docs URL, ticker, or protein symbol</label>
+        <input
+          id="target-input"
+          name="target"
+          type="text"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="Paste GitHub/docs URL, NVDA, or TP53..."
+        >
+        <button id="inspect-btn" type="submit" class="btn-inspect">Inspect</button>
+      </form>
+
+      <div class="preset-group" role="group" aria-label="Verified cutaway presets">
+        <button type="button" class="preset-btn" data-preset="firecrawl-repo" aria-pressed="true">firecrawl/firecrawl</button>
+        <button type="button" class="preset-btn" data-preset="nvda" aria-pressed="false">NVDA FY26</button>
+        <button type="button" class="preset-btn" data-preset="tp53" aria-pressed="false">TP53 Cell</button>
+      </div>
+    </div>
+
+    <div class="header-right">
+      <span id="verification-status" class="verification-status">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span id="verification-status-text">Loading verified scene...</span>
+      </span>
+      <a class="aerostage-cta" href="https://stage.aero-lab.ai/draw" target="_blank" rel="noopener noreferrer">Open in AeroStage -></a>
+    </div>
+  </header>
+
+  <div id="status-banner" class="status-banner" role="status" aria-live="polite" hidden></div>
+
+  <main class="studio-workspace">
+    <section class="stage-panel">
+      <div class="stage-header">
+        <div class="stage-heading-row">
+          <div class="stage-titles">
+            <h1 id="scene-title" tabindex="-1">Loading Cutaway...</h1>
+            <p id="scene-subtitle" class="scene-subtitle">Fetching verified geometry and primary source receipts.</p>
+          </div>
+          <span id="stage-telemetry" class="stage-telemetry">Initializing</span>
+        </div>
+
+        <div class="layer-strip-wrap">
+          <span id="layer-strip-label" class="strip-caption">Layers &amp; Cores</span>
+          <div id="layer-strip" class="layer-strip" role="group" aria-labelledby="layer-strip-label"></div>
+        </div>
+      </div>
+
+      <div id="viewport-wrap" class="viewport-wrap">
+        <canvas
+          id="cutaway-canvas"
+          class="viewport-canvas"
+          aria-label="Interactive 3D cutaway viewport. Drag to orbit, scroll to zoom, or select a layer button above to inspect its receipt."
+        ></canvas>
+        <canvas
+          id="fallback-canvas"
+          class="viewport-canvas fallback-canvas"
+          hidden
+          aria-label="Interactive 2.5D cutaway viewport fallback. Drag to orbit, scroll to zoom, or select a layer button above to inspect its receipt."
+        ></canvas>
+
+        <div class="viewport-hint" aria-hidden="true">Drag to orbit - Scroll to zoom - Click solid to inspect</div>
+
+        <div class="control-dock">
+          <div class="dock-slider-group">
+            <label for="explode-slider" class="dock-label">Explode Layers</label>
+            <input
+              id="explode-slider"
+              class="explode-slider"
+              type="range"
+              min="0"
+              max="100"
+              step="1"
+              value="72"
+              aria-valuetext="72%"
+            >
+            <output id="explode-readout" class="dock-readout" for="explode-slider">72%</output>
+          </div>
+
+          <div class="dock-actions">
+            <button id="cutaway-toggle" type="button" class="dock-btn toggle-btn" aria-pressed="true">
+              Cutaway Plane: <span id="cutaway-state-text" class="toggle-state" aria-hidden="true">ON</span>
+            </button>
+            <button id="reset-view-btn" type="button" class="dock-btn">Reset View</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <aside class="receipt-panel" aria-label="Verified Source Receipt">
+      <div class="receipt-header">
+        <h2>Verified Source Receipt</h2>
+        <span id="receipt-credits" class="credit-meta">0 credits keyless</span>
+      </div>
+
+      <div class="receipt-body">
+        <div class="receipt-solid-card">
+          <div class="solid-card-top">
+            <span id="receipt-solid-swatch" class="solid-swatch" aria-hidden="true"></span>
+            <div class="solid-card-headings">
+              <h3 id="receipt-solid-label">Select a 3D layer</h3>
+              <span id="receipt-solid-meta" class="solid-meta-text">Loading solids...</span>
+            </div>
+          </div>
+
+          <div id="receipt-tier" class="evidence-status is-verified">
+            <span class="evidence-dot" aria-hidden="true"></span>
+            <span id="receipt-tier-text">Verified</span>
+          </div>
+
+          <p id="receipt-title" class="receipt-title"></p>
+          <p id="receipt-source-meta" class="receipt-source-meta"></p>
+        </div>
+
+        <div class="receipt-block">
+          <span class="block-label">Source Path</span>
+          <code id="receipt-path" class="receipt-path">-</code>
+        </div>
+
+        <div class="receipt-block">
+          <span class="block-label">Verbatim Primary Quote</span>
+          <blockquote id="receipt-quote" class="receipt-quote">Loading verified primary source quote...</blockquote>
+        </div>
+
+        <div id="receipt-metrics-section" class="receipt-block">
+          <span class="block-label">Verified Metrics</span>
+          <dl id="receipt-metrics" class="metrics-grid"></dl>
+        </div>
+
+        <div class="receipt-source-footer">
+          <span id="receipt-observed" class="observed-meta"></span>
+          <a
+            id="receipt-link"
+            class="source-link"
+            href="https://github.com/firecrawl/firecrawl"
+            target="_blank"
+            rel="noopener noreferrer"
+          >Open Primary Source -></a>
+        </div>
+
+        <details id="api-key-drawer" class="api-key-drawer">
+          <summary>Use Your Own Firecrawl API Key (Optional)</summary>
+          <div class="api-key-body">
+            <label for="firecrawl-key-input" class="key-label">Firecrawl API Key</label>
+            <p id="firecrawl-key-hint" class="key-hint">
+              Held only in JavaScript memory for this tab and sent as X-Firecrawl-Key on Inspect requests. Never written to localStorage.
+            </p>
+            <div class="key-input-row">
+              <input
+                id="firecrawl-key-input"
+                type="password"
+                autocomplete="off"
+                spellcheck="false"
+                aria-describedby="firecrawl-key-hint"
+                placeholder="fc-..."
+              >
+              <button type="button" id="clear-key-btn" class="btn-subtle">Clear</button>
+            </div>
+            <p id="key-status" class="key-status">Keyless mode active (0 credits for public URLs).</p>
+          </div>
+        </details>
+      </div>
+    </aside>
+  </main>
+
+  <script type="module" src="./viewer.mjs"></script>
+</body>
+</html>

@@ -1,0 +1,317 @@
+{
+  "schemaVersion": "1.0",
+  "id": "tp53-human",
+  "mode": "protein",
+  "title": "TP53 (P04637, P53_HUMAN) - Cellular Localization Cutaway",
+  "subtitle": "UniProtKB/Swiss-Prot 2026_04 experimental organelle map with honest separation of untagged Isoform 1-4 cytoplasmic notes (CC BY 4.0).",
+  "target": "TP53",
+  "verificationBadge": "UniProtKB/Swiss-Prot P04637 (2026_04) - CC BY 4.0",
+  "creditCost": 0,
+  "explodeAxis": [0, 1, 0],
+  "cutawayPlane": { "normal": [0, 0, -1], "constant": 0.15 },
+  "camera": { "distance": 13.5, "azimuthDeg": 34, "elevationDeg": 22 },
+  "groups": [
+    {
+      "id": "cytoplasm-shell",
+      "label": "Plasma Membrane & Cytoplasm",
+      "explodeOffset": [0, 0, 0],
+      "order": 1
+    },
+    {
+      "id": "nucleus-compartment",
+      "label": "Nucleus, Chromatin & PML Body",
+      "explodeOffset": [0, 1.35, 0],
+      "order": 2
+    },
+    {
+      "id": "mitochondria-stress",
+      "label": "Mitochondrion Matrix",
+      "explodeOffset": [1.45, -1.25, 0.65],
+      "order": 3
+    },
+    {
+      "id": "er-network",
+      "label": "Endoplasmic Reticulum",
+      "explodeOffset": [-0.95, -1.05, 0.4],
+      "order": 4
+    },
+    {
+      "id": "centrosome-mtoc",
+      "label": "Centrosome (MTOC)",
+      "explodeOffset": [-1.35, 1.35, 0.45],
+      "order": 5
+    },
+    {
+      "id": "isoform-unverified",
+      "label": "Isoform 1-4 Notes (No Evidence Tag)",
+      "explodeOffset": [0, -2.05, 0.5],
+      "order": 6
+    }
+  ],
+  "solids": [
+    {
+      "id": "tp53-cytoplasm-shell",
+      "groupId": "cytoplasm-shell",
+      "kind": "ball",
+      "label": "Plasma Membrane & Cytoplasm Shell",
+      "role": "shell",
+      "evidenceTier": "experimental",
+      "position": [0, 0, 0],
+      "size": [3.85, 3.45, 3.85],
+      "rotationDeg": [0, 0, 0],
+      "localExplodeOffset": [0, 0, 0],
+      "color": "#38bdf8",
+      "opacity": 0.24,
+      "clippable": true,
+      "receiptId": "rcpt-tp53-cytoplasm"
+    },
+    {
+      "id": "tp53-nuclear-envelope",
+      "groupId": "nucleus-compartment",
+      "kind": "ball",
+      "label": "Nuclear Envelope Shell (GO:0005634)",
+      "role": "shell",
+      "evidenceTier": "experimental",
+      "position": [-0.25, 0.25, -0.15],
+      "size": [1.92, 1.82, 1.92],
+      "rotationDeg": [0, 0, 0],
+      "localExplodeOffset": [0, 0, 0],
+      "color": "#6366f1",
+      "opacity": 0.36,
+      "clippable": true,
+      "receiptId": "rcpt-tp53-nucleus"
+    },
+    {
+      "id": "tp53-chromatin-core",
+      "groupId": "nucleus-compartment",
+      "kind": "ball",
+      "label": "Chromatin & Nucleoplasm Core",
+      "role": "core",
+      "evidenceTier": "experimental",
+      "position": [-0.45, 0.2, -0.15],
+      "size": [0.76, 0.72, 0.76],
+      "rotationDeg": [0, 0, 0],
+      "localExplodeOffset": [-0.4, 0.45, 0.8],
+      "color": "#10b981",
+      "opacity": 0.95,
+      "clippable": false,
+      "receiptId": "rcpt-tp53-chromatin"
+    },
+    {
+      "id": "tp53-pml-nucleolus",
+      "groupId": "nucleus-compartment",
+      "kind": "ball",
+      "label": "PML Body & Nucleolus Core",
+      "role": "core",
+      "evidenceTier": "experimental",
+      "position": [0.65, 0.72, 0.15],
+      "size": [0.38, 0.38, 0.38],
+      "rotationDeg": [0, 0, 0],
+      "localExplodeOffset": [0.55, 0.65, 0.9],
+      "color": "#f97316",
+      "opacity": 0.96,
+      "clippable": false,
+      "receiptId": "rcpt-tp53-pml"
+    },
+    {
+      "id": "tp53-mitochondrion",
+      "groupId": "mitochondria-stress",
+      "kind": "cyl",
+      "label": "Mitochondrion Matrix (Stress Translocation)",
+      "role": "core",
+      "evidenceTier": "experimental",
+      "position": [2.05, -0.9, 0.35],
+      "size": [0.5, 1.42, 0.5],
+      "rotationDeg": [22, 18, 62],
+      "localExplodeOffset": [0.35, -0.25, 0.35],
+      "color": "#f43f5e",
+      "opacity": 0.95,
+      "clippable": false,
+      "receiptId": "rcpt-tp53-mito"
+    },
+    {
+      "id": "tp53-er-ring",
+      "groupId": "er-network",
+      "kind": "ring",
+      "label": "Endoplasmic Reticulum (GO:0005783)",
+      "role": "layer",
+      "evidenceTier": "experimental",
+      "position": [-0.2, -0.25, -0.1],
+      "size": [2.35, 0.22, 0.22],
+      "rotationDeg": [76, 14, 0],
+      "localExplodeOffset": [-0.25, -0.2, 0.3],
+      "color": "#14b8a6",
+      "opacity": 0.88,
+      "clippable": false,
+      "receiptId": "rcpt-tp53-er"
+    },
+    {
+      "id": "tp53-centrosome",
+      "groupId": "centrosome-mtoc",
+      "kind": "cyl",
+      "label": "Centrosome (GO:0005813)",
+      "role": "core",
+      "evidenceTier": "experimental",
+      "position": [-2.1, 1.15, 0.35],
+      "size": [0.32, 0.9, 0.32],
+      "rotationDeg": [15, 0, -28],
+      "localExplodeOffset": [-0.35, 0.3, 0.35],
+      "color": "#c084fc",
+      "opacity": 0.94,
+      "clippable": false,
+      "receiptId": "rcpt-tp53-centrosome"
+    },
+    {
+      "id": "tp53-isoform-ring",
+      "groupId": "isoform-unverified",
+      "kind": "ring",
+      "label": "Isoform 1-4 Cytoplasmic Ring (No Evidence Tag)",
+      "role": "connector",
+      "evidenceTier": "unverified",
+      "position": [0, -1.45, 0],
+      "size": [2.85, 0.13, 0.13],
+      "rotationDeg": [88, -12, 0],
+      "localExplodeOffset": [0, -0.35, 0.35],
+      "color": "#f59e0b",
+      "opacity": 0.78,
+      "clippable": false,
+      "receiptId": "rcpt-tp53-isoforms"
+    }
+  ],
+  "receipts": {
+    "rcpt-tp53-cytoplasm": {
+      "id": "rcpt-tp53-cytoplasm",
+      "title": "Cytoplasm & Cytosol Localization (Experimental)",
+      "badge": "UniProtKB/Swiss-Prot 2026_04 · CC BY 4.0",
+      "evidenceTier": "experimental",
+      "sourceTool": "firecrawl_research_lookup_protein",
+      "sourceUrl": "https://www.uniprot.org/uniprotkb/P04637/entry",
+      "sourcePath": "P04637 (P53_HUMAN) · GO:0005737 · GO:0005829",
+      "verbatimQuote": "Cytoplasm. Experimental [pmid:15340061, pmid:17170702, pmid:19011621, pmid:19033443, pmid:21597459, pmid:22726440, pmid:22914926, pmid:24625977, pmid:26634371]",
+      "metrics": [
+        { "label": "Accession", "value": "P04637 (P53_HUMAN)" },
+        { "label": "GO Terms", "value": "GO:0005737, GO:0005829" },
+        { "label": "Evidence", "value": "Experimental (IDA, 9 PMIDs)" },
+        { "label": "License", "value": "UniProt CC BY 4.0 (2026_04)" }
+      ],
+      "observedAt": "2026-12-14T18:31:18Z"
+    },
+    "rcpt-tp53-nucleus": {
+      "id": "rcpt-tp53-nucleus",
+      "title": "Nuclear Compartment & Translocation (Experimental)",
+      "badge": "UniProtKB/Swiss-Prot 2026_04 · CC BY 4.0",
+      "evidenceTier": "experimental",
+      "sourceTool": "firecrawl_research_lookup_protein",
+      "sourceUrl": "https://www.uniprot.org/uniprotkb/P04637/entry",
+      "sourcePath": "P04637 (P53_HUMAN) · GO:0005634 · GO:0016363",
+      "verbatimQuote": "Nucleus. Experimental [pmid:15340061, pmid:17170702, pmid:17591690, pmid:18206965, pmid:19011621, pmid:21597459, pmid:22914926, pmid:24625977, pmid:26634371]",
+      "metrics": [
+        { "label": "GO Term", "value": "GO:0005634 (nucleus)" },
+        { "label": "Matrix Term", "value": "GO:0016363 (nuclear matrix)" },
+        { "label": "Evidence", "value": "Experimental (IDA, 15 GO PMIDs)" },
+        { "label": "Isoform 1", "value": "Nucleus. Experimental [pmid:23752197]" }
+      ],
+      "observedAt": "2026-12-14T18:31:18Z"
+    },
+    "rcpt-tp53-chromatin": {
+      "id": "rcpt-tp53-chromatin",
+      "title": "Chromatin & Nucleoplasm DNA-Binding Core",
+      "badge": "UniProtKB/Swiss-Prot 2026_04 · CC BY 4.0",
+      "evidenceTier": "experimental",
+      "sourceTool": "firecrawl_research_lookup_protein",
+      "sourceUrl": "https://www.uniprot.org/uniprotkb/P04637/entry",
+      "sourcePath": "P04637 (P53_HUMAN) · GO:0000785 · GO:0005654",
+      "verbatimQuote": "chromatin (GO:0000785), IDA, BHF-UCL [pmid:15710329, pmid:17805299, pmid:22521434]",
+      "metrics": [
+        { "label": "GO Chromatin", "value": "GO:0000785 (IDA, BHF-UCL)" },
+        { "label": "GO Nucleoplasm", "value": "GO:0005654 (IDA, UniProtKB)" },
+        { "label": "Key PMIDs", "value": "15710329, 17805299, 22521434" },
+        { "label": "Function", "value": "Cell cycle arrest, DNA repair, apoptosis" }
+      ],
+      "observedAt": "2026-12-14T18:31:18Z"
+    },
+    "rcpt-tp53-pml": {
+      "id": "rcpt-tp53-pml",
+      "title": "PML Body & Nucleolus Recruitment",
+      "badge": "UniProtKB/Swiss-Prot 2026_04 · CC BY 4.0",
+      "evidenceTier": "experimental",
+      "sourceTool": "firecrawl_research_lookup_protein",
+      "sourceUrl": "https://www.uniprot.org/uniprotkb/P04637/entry",
+      "sourcePath": "P04637 (P53_HUMAN) · GO:0016605 · GO:0005730",
+      "verbatimQuote": "Nucleus, PML body. Experimental [pmid:11025664, pmid:12810724, pmid:36108750]",
+      "metrics": [
+        { "label": "GO PML Body", "value": "GO:0016605 (IDA)" },
+        { "label": "GO Nucleolus", "value": "GO:0005730 (IDA)" },
+        { "label": "Subcellular PMIDs", "value": "11025664, 12810724, 36108750" },
+        { "label": "Co-Recruited", "value": "CHEK2 (PubMed:12810724)" }
+      ],
+      "observedAt": "2026-12-14T18:31:18Z"
+    },
+    "rcpt-tp53-mito": {
+      "id": "rcpt-tp53-mito",
+      "title": "Mitochondrion Matrix Stress Translocation",
+      "badge": "UniProtKB/Swiss-Prot 2026_04 · CC BY 4.0",
+      "evidenceTier": "experimental",
+      "sourceTool": "firecrawl_research_lookup_protein",
+      "sourceUrl": "https://www.uniprot.org/uniprotkb/P04637/entry",
+      "sourcePath": "P04637 (P53_HUMAN) · GO:0005759 · GO:0005739",
+      "verbatimQuote": "Translocates to mitochondria upon oxidative stress (PubMed:22726440). Translocates to mitochondria in response to mitomycin C treatment (PubMed:27323408).",
+      "metrics": [
+        { "label": "GO Term", "value": "GO:0005759 (mitochondrial matrix)" },
+        { "label": "Evidence", "value": "Experimental (EXP)" },
+        { "label": "PMIDs", "value": "22726440, 25168243, 27323408" },
+        { "label": "Triggers", "value": "Oxidative stress, mitomycin C" }
+      ],
+      "observedAt": "2026-12-14T18:31:18Z"
+    },
+    "rcpt-tp53-er": {
+      "id": "rcpt-tp53-er",
+      "title": "Endoplasmic Reticulum Localization",
+      "badge": "UniProtKB/Swiss-Prot 2026_04 · CC BY 4.0",
+      "evidenceTier": "experimental",
+      "sourceTool": "firecrawl_research_lookup_protein",
+      "sourceUrl": "https://www.uniprot.org/uniprotkb/P04637/entry",
+      "sourcePath": "P04637 (P53_HUMAN) · GO:0005783",
+      "verbatimQuote": "endoplasmic reticulum (GO:0005783), EXP, UniProtKB [pmid:17170702]",
+      "metrics": [
+        { "label": "GO Term", "value": "GO:0005783 (endoplasmic reticulum)" },
+        { "label": "Evidence Code", "value": "EXP (UniProtKB)" },
+        { "label": "PMID", "value": "pmid:17170702" }
+      ],
+      "observedAt": "2026-12-14T18:31:18Z"
+    },
+    "rcpt-tp53-centrosome": {
+      "id": "rcpt-tp53-centrosome",
+      "title": "Centrosome / Microtubule Organizing Center",
+      "badge": "UniProtKB/Swiss-Prot 2026_04 · CC BY 4.0",
+      "evidenceTier": "experimental",
+      "sourceTool": "firecrawl_research_lookup_protein",
+      "sourceUrl": "https://www.uniprot.org/uniprotkb/P04637/entry",
+      "sourcePath": "P04637 (P53_HUMAN) · GO:0005813",
+      "verbatimQuote": "Cytoplasm, cytoskeleton, microtubule organizing center, centrosome. Experimental [pmid:28842590]",
+      "metrics": [
+        { "label": "GO Term", "value": "GO:0005813 (centrosome)" },
+        { "label": "Evidence Code", "value": "IDA (UniProtKB)" },
+        { "label": "PMID", "value": "pmid:28842590" }
+      ],
+      "observedAt": "2026-12-14T18:31:18Z"
+    },
+    "rcpt-tp53-isoforms": {
+      "id": "rcpt-tp53-isoforms",
+      "title": "Isoform 1-4 Cytoplasmic Localization (No Evidence Tag)",
+      "badge": "UniProtKB/Swiss-Prot 2026_04 · Untagged Note",
+      "evidenceTier": "unverified",
+      "sourceTool": "firecrawl_research_lookup_protein",
+      "sourceUrl": "https://www.uniprot.org/uniprotkb/P04637/entry",
+      "sourcePath": "P04637 (P53_HUMAN) · Isoforms 1-4 · No evidence tag",
+      "verbatimQuote": "[molecule: Isoform 1] Note: Predominantly nuclear but localizes to the cytoplasm when expressed with isoform 4. No evidence tag",
+      "metrics": [
+        { "label": "Evidence Status", "value": "No evidence tag (Unverified)" },
+        { "label": "Isoforms Listed", "value": "Isoforms 1, 2, 3, 4, 7, 8, 9" },
+        { "label": "Experimental Contrast", "value": "Only Isoform 1 Nucleus has pmid:23752197" },
+        { "label": "Attribution", "value": "UniProt Consortium, CC BY 4.0" }
+      ],
+      "observedAt": "2026-12-14T18:31:18Z"
+    }
+  }
+}

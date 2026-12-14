@@ -1,0 +1,532 @@
+{
+  "schemaVersion": "1.0",
+  "id": "firecrawl-repo",
+  "mode": "repo",
+  "title": "firecrawl/firecrawl - Knowledge Infrastructure Cutaway",
+  "subtitle": "5-layer architecture grounded in live Firecrawl /v2/scrape README and Alexandria GitHub repo metadata (220,338 stars, TypeScript, AGPL-3.0).",
+  "target": "https://github.com/firecrawl/firecrawl",
+  "verificationBadge": "Keyless /v2/scrape + Alexandria GitHub - Verified",
+  "creditCost": 0,
+  "explodeAxis": [0, 1, 0],
+  "cutawayPlane": { "normal": [0, 0, -1], "constant": 0.15 },
+  "camera": { "distance": 15.0, "azimuthDeg": 36, "elevationDeg": 24 },
+  "groups": [
+    {
+      "id": "edge-api-mcp",
+      "label": "API & MCP Edge Gateway",
+      "explodeOffset": [0, 2.2, 0],
+      "order": 1
+    },
+    {
+      "id": "browser-interact",
+      "label": "Browser & /interact Sandbox",
+      "explodeOffset": [0, 1.1, 0],
+      "order": 2
+    },
+    {
+      "id": "crawl-batch-queue",
+      "label": "Async Crawl & Batch Queue",
+      "explodeOffset": [0, 0, 0],
+      "order": 3
+    },
+    {
+      "id": "document-parser",
+      "label": "Document & Markdown Parser",
+      "explodeOffset": [0, -1.1, 0],
+      "order": 4
+    },
+    {
+      "id": "alexandria-router",
+      "label": "Alexandria Data Router",
+      "explodeOffset": [0, -2.2, 0],
+      "order": 5
+    }
+  ],
+  "solids": [
+    {
+      "id": "fc-edge-shell",
+      "groupId": "edge-api-mcp",
+      "kind": "box",
+      "label": "API & Keyless v2 Edge Shell",
+      "role": "shell",
+      "evidenceTier": "verified",
+      "position": [0, 2.4, 0],
+      "size": [5.4, 1.15, 4.0],
+      "rotationDeg": [0, 0, 0],
+      "localExplodeOffset": [0, 0, 0],
+      "color": "#38bdf8",
+      "opacity": 0.28,
+      "clippable": true,
+      "receiptId": "rcpt-fc-edge-shell"
+    },
+    {
+      "id": "fc-scrape-core",
+      "groupId": "edge-api-mcp",
+      "kind": "cyl",
+      "label": "/v2/scrape Endpoint Core",
+      "role": "core",
+      "evidenceTier": "verified",
+      "position": [-0.95, 2.4, -0.05],
+      "size": [0.54, 0.72, 0.54],
+      "rotationDeg": [0, 0, 0],
+      "localExplodeOffset": [-0.55, 0.2, 0.85],
+      "color": "#f97316",
+      "opacity": 0.96,
+      "clippable": false,
+      "receiptId": "rcpt-fc-scrape-core"
+    },
+    {
+      "id": "fc-search-core",
+      "groupId": "edge-api-mcp",
+      "kind": "cyl",
+      "label": "/v2/search Endpoint Core",
+      "role": "core",
+      "evidenceTier": "verified",
+      "position": [0.95, 2.4, -0.05],
+      "size": [0.54, 0.72, 0.54],
+      "rotationDeg": [0, 0, 0],
+      "localExplodeOffset": [0.55, 0.2, 0.85],
+      "color": "#0ea5e9",
+      "opacity": 0.96,
+      "clippable": false,
+      "receiptId": "rcpt-fc-search-core"
+    },
+    {
+      "id": "fc-mcp-ring",
+      "groupId": "edge-api-mcp",
+      "kind": "ring",
+      "label": "MCP & Agent CLI Ring",
+      "role": "connector",
+      "evidenceTier": "verified",
+      "position": [0, 2.42, -0.05],
+      "size": [1.7, 0.11, 0.11],
+      "rotationDeg": [90, 0, 0],
+      "localExplodeOffset": [0, 0.55, 0.55],
+      "color": "#a855f7",
+      "opacity": 0.92,
+      "clippable": false,
+      "receiptId": "rcpt-fc-mcp-ring"
+    },
+    {
+      "id": "fc-interact-shell",
+      "groupId": "browser-interact",
+      "kind": "box",
+      "label": "Stateful Browser & /interact Shell",
+      "role": "shell",
+      "evidenceTier": "verified",
+      "position": [0, 1.15, 0],
+      "size": [5.4, 1.1, 4.0],
+      "rotationDeg": [0, 0, 0],
+      "localExplodeOffset": [0, 0, 0],
+      "color": "#f97316",
+      "opacity": 0.28,
+      "clippable": true,
+      "receiptId": "rcpt-fc-interact-shell"
+    },
+    {
+      "id": "fc-interact-core",
+      "groupId": "browser-interact",
+      "kind": "box",
+      "label": "/interact Prompt & LiveView Core",
+      "role": "core",
+      "evidenceTier": "verified",
+      "position": [-1.15, 1.15, -0.05],
+      "size": [1.65, 0.64, 1.45],
+      "rotationDeg": [0, 0, 0],
+      "localExplodeOffset": [-0.5, 0.15, 0.9],
+      "color": "#fb923c",
+      "opacity": 0.95,
+      "clippable": false,
+      "receiptId": "rcpt-fc-interact-core"
+    },
+    {
+      "id": "fc-agent-browser-core",
+      "groupId": "browser-interact",
+      "kind": "cyl",
+      "label": "Autonomous /v2/agent & Browser Core",
+      "role": "core",
+      "evidenceTier": "verified",
+      "position": [1.25, 1.15, -0.05],
+      "size": [0.66, 0.68, 0.66],
+      "rotationDeg": [0, 0, 0],
+      "localExplodeOffset": [0.5, 0.15, 0.9],
+      "color": "#f59e0b",
+      "opacity": 0.95,
+      "clippable": false,
+      "receiptId": "rcpt-fc-agent-browser-core"
+    },
+    {
+      "id": "fc-queue-layer",
+      "groupId": "crawl-batch-queue",
+      "kind": "box",
+      "label": "Redis, Postgres & Worker Queue Shell",
+      "role": "shell",
+      "evidenceTier": "verified",
+      "position": [0, -0.05, 0],
+      "size": [5.2, 0.95, 3.8],
+      "rotationDeg": [0, 0, 0],
+      "localExplodeOffset": [0, 0, 0],
+      "color": "#64748b",
+      "opacity": 0.32,
+      "clippable": true,
+      "receiptId": "rcpt-fc-queue-layer"
+    },
+    {
+      "id": "fc-crawl-core",
+      "groupId": "crawl-batch-queue",
+      "kind": "cyl",
+      "label": "Async /v2/crawl, Map & Batch Core",
+      "role": "core",
+      "evidenceTier": "verified",
+      "position": [0, -0.05, -0.05],
+      "size": [0.95, 0.62, 0.95],
+      "rotationDeg": [0, 0, 0],
+      "localExplodeOffset": [0, 0, 0.95],
+      "color": "#94a3b8",
+      "opacity": 0.95,
+      "clippable": false,
+      "receiptId": "rcpt-fc-crawl-core"
+    },
+    {
+      "id": "fc-v2-bus",
+      "groupId": "crawl-batch-queue",
+      "kind": "tube",
+      "label": "Unified v2 API & Localhost Bus",
+      "role": "connector",
+      "evidenceTier": "verified",
+      "position": [0, 0, -1.35],
+      "size": [0.22, 4.9, 0.22],
+      "rotationDeg": [0, 0, 0],
+      "localExplodeOffset": [0, 0, -0.35],
+      "color": "#38bdf8",
+      "opacity": 0.86,
+      "clippable": false,
+      "receiptId": "rcpt-fc-v2-bus"
+    },
+    {
+      "id": "fc-parser-slab",
+      "groupId": "document-parser",
+      "kind": "box",
+      "label": "Markdown, HTML, PDF & Office Parser",
+      "role": "shell",
+      "evidenceTier": "verified",
+      "position": [0, -1.2, 0],
+      "size": [5.2, 0.95, 3.8],
+      "rotationDeg": [0, 0, 0],
+      "localExplodeOffset": [0, 0, 0],
+      "color": "#6366f1",
+      "opacity": 0.3,
+      "clippable": true,
+      "receiptId": "rcpt-fc-parser-slab"
+    },
+    {
+      "id": "fc-schema-core",
+      "groupId": "document-parser",
+      "kind": "box",
+      "label": "Clean Markdown & Structured JSON Core",
+      "role": "core",
+      "evidenceTier": "verified",
+      "position": [0, -1.2, -0.05],
+      "size": [2.2, 0.56, 1.45],
+      "rotationDeg": [0, 0, 0],
+      "localExplodeOffset": [0, -0.1, 0.95],
+      "color": "#818cf8",
+      "opacity": 0.95,
+      "clippable": false,
+      "receiptId": "rcpt-fc-schema-core"
+    },
+    {
+      "id": "fc-alexandria-shell",
+      "groupId": "alexandria-router",
+      "kind": "box",
+      "label": "Alexandria Data Router Shell",
+      "role": "shell",
+      "evidenceTier": "verified",
+      "position": [0, -2.4, 0],
+      "size": [5.4, 1.15, 4.0],
+      "rotationDeg": [0, 0, 0],
+      "localExplodeOffset": [0, 0, 0],
+      "color": "#06b6d4",
+      "opacity": 0.28,
+      "clippable": true,
+      "receiptId": "rcpt-fc-alexandria-shell"
+    },
+    {
+      "id": "fc-alexandria-discovery",
+      "groupId": "alexandria-router",
+      "kind": "cyl",
+      "label": "Provider Discovery Index Core",
+      "role": "core",
+      "evidenceTier": "verified",
+      "position": [-1.15, -2.4, -0.05],
+      "size": [0.66, 0.7, 0.66],
+      "rotationDeg": [0, 0, 0],
+      "localExplodeOffset": [-0.5, -0.2, 0.9],
+      "color": "#22d3ee",
+      "opacity": 0.96,
+      "clippable": false,
+      "receiptId": "rcpt-fc-alexandria-discovery"
+    },
+    {
+      "id": "fc-alexandria-source",
+      "groupId": "alexandria-router",
+      "kind": "cyl",
+      "label": "Direct Source Attribution Core",
+      "role": "core",
+      "evidenceTier": "verified",
+      "position": [1.15, -2.4, -0.05],
+      "size": [0.66, 0.7, 0.66],
+      "rotationDeg": [0, 0, 0],
+      "localExplodeOffset": [0.5, -0.2, 0.9],
+      "color": "#10b981",
+      "opacity": 0.96,
+      "clippable": false,
+      "receiptId": "rcpt-fc-alexandria-source"
+    }
+  ],
+  "receipts": {
+    "rcpt-fc-edge-shell": {
+      "id": "rcpt-fc-edge-shell",
+      "title": "Firecrawl Cloud, Local & Repository Overview",
+      "badge": "Live Firecrawl /v2/scrape + Alexandria GitHub",
+      "evidenceTier": "verified",
+      "sourceTool": "alexandria:github-com/repositories/repo",
+      "sourceUrl": "https://github.com/firecrawl/firecrawl",
+      "sourcePath": "firecrawl/firecrawl · README.md",
+      "verbatimQuote": "You can use Firecrawl three ways. This repo holds the code for Firecrawl Local and the self-hosted server, along with SDKs that work with all three.",
+      "metrics": [
+        { "label": "GitHub Stars", "value": "220,338" },
+        { "label": "Forks", "value": "11,619" },
+        { "label": "Language", "value": "TypeScript" },
+        { "label": "License", "value": "AGPL-3.0" },
+        { "label": "Last Pushed", "value": "2026-12-14T17:34:03Z" },
+        { "label": "Default Branch", "value": "main" }
+      ],
+      "observedAt": "2026-12-14T18:31:18Z"
+    },
+    "rcpt-fc-scrape-core": {
+      "id": "rcpt-fc-scrape-core",
+      "title": "Firecrawl /v2/scrape Endpoint",
+      "badge": "Live Firecrawl /v2/scrape",
+      "evidenceTier": "verified",
+      "sourceTool": "firecrawl:/v2/scrape",
+      "sourceUrl": "https://github.com/firecrawl/firecrawl#scrape",
+      "sourcePath": "POST https://api.firecrawl.dev/v2/scrape",
+      "verbatimQuote": "Get clean Markdown, structured JSON, screenshots and more from any page.",
+      "metrics": [
+        { "label": "Endpoint", "value": "POST /v2/scrape" },
+        { "label": "CLI Command", "value": "npx -y firecrawl-cli@latest scrape" },
+        { "label": "Outputs", "value": "Markdown, JSON, screenshots" }
+      ],
+      "observedAt": "2026-12-14T18:11:41Z"
+    },
+    "rcpt-fc-search-core": {
+      "id": "rcpt-fc-search-core",
+      "title": "Firecrawl /v2/search Endpoint",
+      "badge": "Live Firecrawl /v2/scrape",
+      "evidenceTier": "verified",
+      "sourceTool": "firecrawl:/v2/scrape",
+      "sourceUrl": "https://github.com/firecrawl/firecrawl#search",
+      "sourcePath": "POST https://api.firecrawl.dev/v2/search",
+      "verbatimQuote": "Search the web and get full content from results.",
+      "metrics": [
+        { "label": "Endpoint", "value": "POST /v2/search" },
+        { "label": "CLI Command", "value": "firecrawl search \"firecrawl\" --limit 5" },
+        { "label": "Local Routing", "value": "Firecrawl Cloud (no account needed)" }
+      ],
+      "observedAt": "2026-12-14T18:11:41Z"
+    },
+    "rcpt-fc-mcp-ring": {
+      "id": "rcpt-fc-mcp-ring",
+      "title": "MCP Server & AI Agent Onboarding",
+      "badge": "Live Firecrawl /v2/scrape",
+      "evidenceTier": "verified",
+      "sourceTool": "firecrawl:/v2/scrape",
+      "sourceUrl": "https://github.com/firecrawl/firecrawl#connect-your-ai-agent",
+      "sourcePath": "README.md#connect-your-ai-agent · firecrawl-mcp",
+      "verbatimQuote": "The Firecrawl CLI gives your AI agent every Cloud tool with one command. It works with Claude Code, Antigravity, OpenCode and more, so restart your agent after installing.",
+      "metrics": [
+        { "label": "CLI Init", "value": "npx -y firecrawl-cli@latest init --all --browser" },
+        { "label": "MCP Package", "value": "npx -y firecrawl-mcp" },
+        { "label": "Skills Catalog", "value": "npx skills add firecrawl/skills" }
+      ],
+      "observedAt": "2026-12-14T18:11:41Z"
+    },
+    "rcpt-fc-interact-shell": {
+      "id": "rcpt-fc-interact-shell",
+      "title": "Managed Browser & Cloud Runtime",
+      "badge": "Live Firecrawl /v2/scrape",
+      "evidenceTier": "verified",
+      "sourceTool": "firecrawl:/v2/scrape",
+      "sourceUrl": "https://github.com/firecrawl/firecrawl#firecrawl-cloud",
+      "sourcePath": "README.md#firecrawl-cloud",
+      "verbatimQuote": "Firecrawl Cloud runs everything Firecrawl Local does at scale, with no browser or machine of your own to look after. It also adds search, Alexandria, Interact and Agent, all through a single API.",
+      "metrics": [
+        { "label": "Runtime", "value": "Managed JS Browser" },
+        { "label": "Capabilities", "value": "Scrape, Search, Interact, Agent" },
+        { "label": "Availability", "value": "Firecrawl Cloud" }
+      ],
+      "observedAt": "2026-12-14T18:11:41Z"
+    },
+    "rcpt-fc-interact-core": {
+      "id": "rcpt-fc-interact-core",
+      "title": "Stateful /interact Browser Session",
+      "badge": "Live Firecrawl /v2/scrape",
+      "evidenceTier": "verified",
+      "sourceTool": "firecrawl:/v2/scrape",
+      "sourceUrl": "https://github.com/firecrawl/firecrawl#interact",
+      "sourcePath": "POST https://api.firecrawl.dev/v2/scrape/SCRAPE_ID/interact",
+      "verbatimQuote": "Scrape a page, then interact with it using AI prompts or code.",
+      "metrics": [
+        { "label": "Endpoint", "value": "POST /v2/scrape/:id/interact" },
+        { "label": "Session Handle", "value": "metadata.scrapeId" },
+        { "label": "Live Inspector", "value": "liveViewUrl" }
+      ],
+      "observedAt": "2026-12-14T18:11:41Z"
+    },
+    "rcpt-fc-agent-browser-core": {
+      "id": "rcpt-fc-agent-browser-core",
+      "title": "Autonomous /v2/agent & Browser Navigation",
+      "badge": "Live Firecrawl /v2/scrape",
+      "evidenceTier": "verified",
+      "sourceTool": "firecrawl:/v2/scrape",
+      "sourceUrl": "https://github.com/firecrawl/firecrawl#agent",
+      "sourcePath": "POST https://api.firecrawl.dev/v2/agent",
+      "verbatimQuote": "Describe what you need, and our AI agent searches, navigates and retrieves it with no URLs required.",
+      "metrics": [
+        { "label": "Endpoint", "value": "POST /v2/agent" },
+        { "label": "Model", "value": "spark-2" },
+        { "label": "Output Mode", "value": "Result + sources + schema" }
+      ],
+      "observedAt": "2026-12-14T18:11:41Z"
+    },
+    "rcpt-fc-queue-layer": {
+      "id": "rcpt-fc-queue-layer",
+      "title": "Self-Hosted Queue, Database & Browser Stack",
+      "badge": "Live Firecrawl /v2/scrape",
+      "evidenceTier": "verified",
+      "sourceTool": "firecrawl:/v2/scrape",
+      "sourceUrl": "https://github.com/firecrawl/firecrawl#self-hosting",
+      "sourcePath": "apps/api · SELF_HOST.md",
+      "verbatimQuote": "The server runs with Docker Compose alongside Redis, PostgreSQL and a browser service, and the self-hosting guide takes you from checkout to your first scrape.",
+      "metrics": [
+        { "label": "Queue & State", "value": "Redis + PostgreSQL" },
+        { "label": "Deployment", "value": "Docker Compose / K8s / Helm" },
+        { "label": "Server Source", "value": "apps/api (AGPL-3.0)" }
+      ],
+      "observedAt": "2026-12-14T18:11:41Z"
+    },
+    "rcpt-fc-crawl-core": {
+      "id": "rcpt-fc-crawl-core",
+      "title": "Async /v2/crawl, Map & Batch Scrape",
+      "badge": "Live Firecrawl /v2/scrape",
+      "evidenceTier": "verified",
+      "sourceTool": "firecrawl:/v2/scrape",
+      "sourceUrl": "https://github.com/firecrawl/firecrawl#crawl",
+      "sourcePath": "POST https://api.firecrawl.dev/v2/crawl · batch_scrape · map",
+      "verbatimQuote": "Crawl an entire website and get content from all pages.",
+      "metrics": [
+        { "label": "Async Endpoint", "value": "POST /v2/crawl" },
+        { "label": "URL Discovery", "value": "app.map(url, search)" },
+        { "label": "Bulk Mode", "value": "app.batch_scrape(urls)" }
+      ],
+      "observedAt": "2026-12-14T18:11:41Z"
+    },
+    "rcpt-fc-v2-bus": {
+      "id": "rcpt-fc-v2-bus",
+      "title": "Unified v2 API Bus (Cloud & Localhost:3002)",
+      "badge": "Live Firecrawl /v2/scrape",
+      "evidenceTier": "verified",
+      "sourceTool": "firecrawl:/v2/scrape",
+      "sourceUrl": "https://github.com/firecrawl/firecrawl#run-the-firecrawl-api-on-localhost",
+      "sourcePath": "apps/local · http://localhost:3002",
+      "verbatimQuote": "serve answers the Firecrawl v2 API on port 3002, so code written for Firecrawl runs against it unchanged and local routes need no API key.",
+      "metrics": [
+        { "label": "Local Binary", "value": "cargo install firecrawl-local" },
+        { "label": "Local Port", "value": "http://localhost:3002" },
+        { "label": "SDK Languages", "value": "Python, Node, Go, Rust, Java, Ruby, .NET, PHP, Elixir" }
+      ],
+      "observedAt": "2026-12-14T18:11:41Z"
+    },
+    "rcpt-fc-parser-slab": {
+      "id": "rcpt-fc-parser-slab",
+      "title": "Local & Cloud Document Parser (HTML, PDF, Office)",
+      "badge": "Live Firecrawl /v2/scrape",
+      "evidenceTier": "verified",
+      "sourceTool": "firecrawl:/v2/scrape",
+      "sourceUrl": "https://github.com/firecrawl/firecrawl#firecrawl-local",
+      "sourcePath": "README.md#firecrawl-local",
+      "verbatimQuote": "Pages that need JavaScript render in the Chrome or Chromium already on your machine, and PDFs and Office documents are parsed locally too. Without a browser, static pages still work and a page that needed one comes back with a warning.",
+      "metrics": [
+        { "label": "Formats", "value": "Markdown, HTML, raw HTML, links" },
+        { "label": "Documents", "value": "PDFs & Office documents" },
+        { "label": "Compliance", "value": "Respects robots.txt by default" }
+      ],
+      "observedAt": "2026-12-14T18:11:41Z"
+    },
+    "rcpt-fc-schema-core": {
+      "id": "rcpt-fc-schema-core",
+      "title": "Token-Efficient Markdown & Structured Data Extraction",
+      "badge": "Live Firecrawl /v2/scrape",
+      "evidenceTier": "verified",
+      "sourceTool": "firecrawl:/v2/scrape",
+      "sourceUrl": "https://github.com/firecrawl/firecrawl#firecrawl-cloud",
+      "sourcePath": "README.md#firecrawl-cloud · formats",
+      "verbatimQuote": "Clean Markdown or structured data. Plus screenshots and more, so your AI agents spend fewer tokens.",
+      "metrics": [
+        { "label": "Primary Format", "value": "Clean Markdown" },
+        { "label": "Cloud Extras", "value": "Structured JSON, summaries, screenshots" },
+        { "label": "Repo Size", "value": "198,521 KB" }
+      ],
+      "observedAt": "2026-12-14T18:11:41Z"
+    },
+    "rcpt-fc-alexandria-shell": {
+      "id": "rcpt-fc-alexandria-shell",
+      "title": "Firecrawl Alexandria Structured Data Library",
+      "badge": "Live Firecrawl /v2/scrape",
+      "evidenceTier": "verified",
+      "sourceTool": "firecrawl:/v2/scrape",
+      "sourceUrl": "https://github.com/firecrawl/firecrawl#alexandria",
+      "sourcePath": "README.md#alexandria · alexandria.firecrawl.dev",
+      "verbatimQuote": "Firecrawl Alexandria is a library of data providers your agents can call. Available on Firecrawl Cloud. The best answer usually lives at the source, like a company's filings, a court's opinion, a research paper or a flight's live status.",
+      "metrics": [
+        { "label": "Catalog", "value": "alexandria.firecrawl.dev" },
+        { "label": "Data Domains", "value": "Filings, court records, papers, repos" },
+        { "label": "Auth", "value": "Single Firecrawl account & key" }
+      ],
+      "observedAt": "2026-12-14T18:11:41Z"
+    },
+    "rcpt-fc-alexandria-discovery": {
+      "id": "rcpt-fc-alexandria-discovery",
+      "title": "Alexandria Free Provider Discovery",
+      "badge": "Live Firecrawl /v2/scrape",
+      "evidenceTier": "verified",
+      "sourceTool": "firecrawl:/v2/scrape",
+      "sourceUrl": "https://github.com/firecrawl/firecrawl#alexandria",
+      "sourcePath": "alexandria_library_search · alexandria_library_read",
+      "verbatimQuote": "Your agent discovers a data tool, checks its inputs and price, then runs it. Discovery is free, and running a tool uses the credits listed on it. Install it in your AI agent from alexandria.firecrawl.dev, or see the Alexandria documentation for CLI, MCP, SDK and API usage. Firecrawl Local can use it once you sign in with firecrawl-local login.",
+      "metrics": [
+        { "label": "Discovery Cost", "value": "0 credits (Free)" },
+        { "label": "Execution Pricing", "value": "Listed per provider tool" },
+        { "label": "Local Bridge", "value": "firecrawl-local login" }
+      ],
+      "observedAt": "2026-12-14T18:11:41Z"
+    },
+    "rcpt-fc-alexandria-source": {
+      "id": "rcpt-fc-alexandria-source",
+      "title": "Direct Source-Pinned Attribution",
+      "badge": "Live Firecrawl /v2/scrape",
+      "evidenceTier": "verified",
+      "sourceTool": "firecrawl:/v2/scrape",
+      "sourceUrl": "https://github.com/firecrawl/firecrawl#alexandria",
+      "sourcePath": "README.md#alexandria · provider attribution",
+      "verbatimQuote": "So your agent goes to the source instead of a page about it, and every answer shows where it came from. Data providers get paid when agents use their data. It all runs on the Firecrawl account, key and credits you already have.",
+      "metrics": [
+        { "label": "Provenance", "value": "Every answer cites primary source" },
+        { "label": "Provider Economics", "value": "Paid per agent call" },
+        { "label": "Domain Match", "value": "github-com, fiscal-ai, uniprot" }
+      ],
+      "observedAt": "2026-12-14T18:11:41Z"
+    }
+  }
+}

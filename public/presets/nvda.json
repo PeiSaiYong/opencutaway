@@ -1,0 +1,284 @@
+{
+  "schemaVersion": "1.0",
+  "id": "nvda-fy2026",
+  "mode": "ticker",
+  "title": "NVIDIA (NASDAQ: NVDA) - FY2026 Revenue Cutaway",
+  "subtitle": "Audited FY2026 segment breakdown ($215.938B total, +65.5% YoY vs FY2025 $130.497B) from Fiscal.ai Alexandria & SEC CIK 0001045810.",
+  "target": "NVDA",
+  "verificationBadge": "Alexandria Fiscal.ai + SEC CIK 0001045810 - Verified",
+  "creditCost": 0,
+  "explodeAxis": [0, 1, 0],
+  "cutawayPlane": { "normal": [0, 0, -1], "constant": 0.15 },
+  "camera": { "distance": 14.5, "azimuthDeg": 36, "elevationDeg": 24 },
+  "groups": [
+    {
+      "id": "oem-other",
+      "label": "OEM & Other ($0.62B)",
+      "explodeOffset": [0, 2.35, 0],
+      "order": 1
+    },
+    {
+      "id": "automotive",
+      "label": "Automotive ($2.35B)",
+      "explodeOffset": [0, 1.75, 0],
+      "order": 2
+    },
+    {
+      "id": "pro-viz",
+      "label": "Professional Visualization ($3.19B)",
+      "explodeOffset": [0, 1.15, 0],
+      "order": 3
+    },
+    {
+      "id": "gaming",
+      "label": "Gaming ($16.04B)",
+      "explodeOffset": [0, 0.55, 0],
+      "order": 4
+    },
+    {
+      "id": "data-center",
+      "label": "Data Center ($193.74B)",
+      "explodeOffset": [0, -1.1, 0],
+      "order": 5
+    }
+  ],
+  "solids": [
+    {
+      "id": "nvda-dc-shell",
+      "groupId": "data-center",
+      "kind": "box",
+      "label": "Data Center Shell ($193.74B, 89.7%)",
+      "role": "shell",
+      "evidenceTier": "verified",
+      "position": [0, -1.6, 0],
+      "size": [5.6, 3.0, 4.4],
+      "rotationDeg": [0, 0, 0],
+      "localExplodeOffset": [0, 0, 0],
+      "color": "#10b981",
+      "opacity": 0.32,
+      "clippable": true,
+      "receiptId": "rcpt-nvda-dc"
+    },
+    {
+      "id": "nvda-hyperscale-core",
+      "groupId": "data-center",
+      "kind": "cyl",
+      "label": "Hyperscale Core ($123.78B, 57.3%)",
+      "role": "core",
+      "evidenceTier": "verified",
+      "position": [-1.2, -1.65, -0.1],
+      "size": [1.08, 2.3, 1.08],
+      "rotationDeg": [0, 0, 0],
+      "localExplodeOffset": [-0.55, 0.25, 0.95],
+      "color": "#34d399",
+      "opacity": 0.96,
+      "clippable": false,
+      "receiptId": "rcpt-nvda-hyperscale"
+    },
+    {
+      "id": "nvda-aiclouds-core",
+      "groupId": "data-center",
+      "kind": "cyl",
+      "label": "AI Clouds & Enterprise Core ($69.96B, 32.4%)",
+      "role": "core",
+      "evidenceTier": "verified",
+      "position": [1.3, -1.75, -0.1],
+      "size": [0.84, 2.1, 0.84],
+      "rotationDeg": [0, 0, 0],
+      "localExplodeOffset": [0.55, 0.25, 0.95],
+      "color": "#2dd4bf",
+      "opacity": 0.96,
+      "clippable": false,
+      "receiptId": "rcpt-nvda-aiclouds"
+    },
+    {
+      "id": "nvda-gaming-slab",
+      "groupId": "gaming",
+      "kind": "box",
+      "label": "Gaming ($16.04B, 7.4%)",
+      "role": "layer",
+      "evidenceTier": "verified",
+      "position": [0, 0.52, 0],
+      "size": [4.2, 0.78, 3.4],
+      "rotationDeg": [0, 0, 0],
+      "localExplodeOffset": [0, 0, 0],
+      "color": "#38bdf8",
+      "opacity": 0.9,
+      "clippable": false,
+      "receiptId": "rcpt-nvda-gaming"
+    },
+    {
+      "id": "nvda-proviz-slab",
+      "groupId": "pro-viz",
+      "kind": "box",
+      "label": "Professional Visualization ($3.19B, 1.5%)",
+      "role": "layer",
+      "evidenceTier": "verified",
+      "position": [0, 1.28, 0],
+      "size": [3.2, 0.44, 2.6],
+      "rotationDeg": [0, 0, 0],
+      "localExplodeOffset": [0, 0, 0],
+      "color": "#6366f1",
+      "opacity": 0.92,
+      "clippable": false,
+      "receiptId": "rcpt-nvda-proviz"
+    },
+    {
+      "id": "nvda-auto-slab",
+      "groupId": "automotive",
+      "kind": "box",
+      "label": "Automotive ($2.35B, 1.1%)",
+      "role": "layer",
+      "evidenceTier": "verified",
+      "position": [0, 1.88, 0],
+      "size": [2.6, 0.36, 2.2],
+      "rotationDeg": [0, 0, 0],
+      "localExplodeOffset": [0, 0, 0],
+      "color": "#8b5cf6",
+      "opacity": 0.92,
+      "clippable": false,
+      "receiptId": "rcpt-nvda-auto"
+    },
+    {
+      "id": "nvda-oem-slab",
+      "groupId": "oem-other",
+      "kind": "box",
+      "label": "OEM & Other ($0.62B, 0.3%)",
+      "role": "layer",
+      "evidenceTier": "verified",
+      "position": [0, 2.38, 0],
+      "size": [1.9, 0.28, 1.6],
+      "rotationDeg": [0, 0, 0],
+      "localExplodeOffset": [0, 0, 0],
+      "color": "#f59e0b",
+      "opacity": 0.95,
+      "clippable": false,
+      "receiptId": "rcpt-nvda-oem"
+    }
+  ],
+  "receipts": {
+    "rcpt-nvda-dc": {
+      "id": "rcpt-nvda-dc",
+      "title": "Data Center Revenue Rollup (FY2026)",
+      "badge": "Alexandria Fiscal.ai · SEC 10-K",
+      "evidenceTier": "verified",
+      "sourceTool": "alexandria:fiscal-ai/company/segments-and-kpis",
+      "sourceUrl": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0001045810&type=10-K",
+      "sourcePath": "NASDAQ_NVDA · 3_Annual_2026-01-25 · 3_KPIS_47370",
+      "verbatimQuote": "companyKey=NASDAQ_NVDA | cik=1045810 | chiefExecutiveOfficer=Jensen Huang | marketCapUsd=3060720000000 | periodId=3_Annual_2026-01-25 (reportDate=2026-01-25, fiscalYear=2026) | metricId=3_KPIS_47370 | metricName=Data Center Revenue | metricType=Segment | isRollup=true | value=193737000000 USD | priorPeriod=3_Annual_2025-01-26 value=115186000000 USD",
+      "metrics": [
+        { "label": "FY2026 Revenue", "value": "$193.74B ($193,737M)" },
+        { "label": "FY2025 Revenue", "value": "$115.19B ($115,186M)" },
+        { "label": "YoY Growth", "value": "+68.2%" },
+        { "label": "Share of Total", "value": "89.7% of $215.94B" },
+        { "label": "SEC CIK", "value": "0001045810" },
+        { "label": "Market Cap", "value": "$3.06T (CEO Jensen Huang)" }
+      ],
+      "observedAt": "2026-12-09T21:58:51Z"
+    },
+    "rcpt-nvda-hyperscale": {
+      "id": "rcpt-nvda-hyperscale",
+      "title": "Hyperscale Revenue Core (FY2026)",
+      "badge": "Alexandria Fiscal.ai · FY26 Segment Taxonomy",
+      "evidenceTier": "verified",
+      "sourceTool": "alexandria:fiscal-ai/company/segments-and-kpis",
+      "sourceUrl": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0001045810",
+      "sourcePath": "NASDAQ_NVDA · 3_Annual_2026-01-25 · 3_KPIS_22395",
+      "verbatimQuote": "companyKey=NASDAQ_NVDA | cik=1045810 | periodId=3_Annual_2026-01-25 (reportDate=2026-01-25, fiscalYear=2026) | metricId=3_KPIS_22395 | metricName=Hyperscale Revenue | metricType=Segment | isRollup=false | value=123781000000 USD | priorPeriod=3_Annual_2025-01-26 value=59933000000 USD",
+      "metrics": [
+        { "label": "FY2026 Revenue", "value": "$123.78B ($123,781M)" },
+        { "label": "FY2025 Revenue", "value": "$59.93B ($59,933M)" },
+        { "label": "YoY Growth", "value": "+106.5%" },
+        { "label": "Share of Total", "value": "57.3%" },
+        { "label": "Share of Data Center", "value": "63.9%" }
+      ],
+      "observedAt": "2026-12-09T21:58:51Z"
+    },
+    "rcpt-nvda-aiclouds": {
+      "id": "rcpt-nvda-aiclouds",
+      "title": "AI Clouds, Industrial, & Enterprise Revenue Core (FY2026)",
+      "badge": "Alexandria Fiscal.ai · FY26 Segment Taxonomy",
+      "evidenceTier": "verified",
+      "sourceTool": "alexandria:fiscal-ai/company/segments-and-kpis",
+      "sourceUrl": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0001045810",
+      "sourcePath": "NASDAQ_NVDA · 3_Annual_2026-01-25 · 3_KPIS_41276",
+      "verbatimQuote": "companyKey=NASDAQ_NVDA | cik=1045810 | periodId=3_Annual_2026-01-25 (reportDate=2026-01-25, fiscalYear=2026) | metricId=3_KPIS_41276 | metricName=AI Clouds, Industrial, & Enterprise Revenue | metricType=Segment | isRollup=false | value=69956000000 USD | priorPeriod=3_Annual_2025-01-26 value=55253000000 USD",
+      "metrics": [
+        { "label": "FY2026 Revenue", "value": "$69.96B ($69,956M)" },
+        { "label": "FY2025 Revenue", "value": "$55.25B ($55,253M)" },
+        { "label": "YoY Growth", "value": "+26.6%" },
+        { "label": "Share of Total", "value": "32.4%" },
+        { "label": "Share of Data Center", "value": "36.1%" }
+      ],
+      "observedAt": "2026-12-09T21:58:51Z"
+    },
+    "rcpt-nvda-gaming": {
+      "id": "rcpt-nvda-gaming",
+      "title": "Gaming Segment Revenue (FY2026)",
+      "badge": "Alexandria Fiscal.ai · SEC 10-K",
+      "evidenceTier": "verified",
+      "sourceTool": "alexandria:fiscal-ai/company/segments-and-kpis",
+      "sourceUrl": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0001045810&type=10-K",
+      "sourcePath": "NASDAQ_NVDA · 3_Annual_2026-01-25 · 3_KPIS_24630",
+      "verbatimQuote": "companyKey=NASDAQ_NVDA | cik=1045810 | periodId=3_Annual_2026-01-25 (reportDate=2026-01-25, fiscalYear=2026) | metricId=3_KPIS_24630 | metricName=Gaming Revenue | metricType=Segment | isRollup=false | value=16042000000 USD | priorPeriod=3_Annual_2025-01-26 value=11350000000 USD",
+      "metrics": [
+        { "label": "FY2026 Revenue", "value": "$16.04B ($16,042M)" },
+        { "label": "FY2025 Revenue", "value": "$11.35B ($11,350M)" },
+        { "label": "YoY Growth", "value": "+41.3%" },
+        { "label": "Share of Total", "value": "7.4%" }
+      ],
+      "observedAt": "2026-12-09T21:58:51Z"
+    },
+    "rcpt-nvda-proviz": {
+      "id": "rcpt-nvda-proviz",
+      "title": "Professional Visualization Revenue (FY2026)",
+      "badge": "Alexandria Fiscal.ai · SEC 10-K",
+      "evidenceTier": "verified",
+      "sourceTool": "alexandria:fiscal-ai/company/segments-and-kpis",
+      "sourceUrl": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0001045810&type=10-K",
+      "sourcePath": "NASDAQ_NVDA · 3_Annual_2026-01-25 · 3_KPIS_73883",
+      "verbatimQuote": "companyKey=NASDAQ_NVDA | cik=1045810 | periodId=3_Annual_2026-01-25 (reportDate=2026-01-25, fiscalYear=2026) | metricId=3_KPIS_73883 | metricName=Professional Visualization Revenue | metricType=Segment | isRollup=false | value=3191000000 USD | priorPeriod=3_Annual_2025-01-26 value=1878000000 USD",
+      "metrics": [
+        { "label": "FY2026 Revenue", "value": "$3.19B ($3,191M)" },
+        { "label": "FY2025 Revenue", "value": "$1.88B ($1,878M)" },
+        { "label": "YoY Growth", "value": "+69.9%" },
+        { "label": "Share of Total", "value": "1.5%" }
+      ],
+      "observedAt": "2026-12-09T21:58:51Z"
+    },
+    "rcpt-nvda-auto": {
+      "id": "rcpt-nvda-auto",
+      "title": "Automotive Segment Revenue (FY2026)",
+      "badge": "Alexandria Fiscal.ai · SEC 10-K",
+      "evidenceTier": "verified",
+      "sourceTool": "alexandria:fiscal-ai/company/segments-and-kpis",
+      "sourceUrl": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0001045810&type=10-K",
+      "sourcePath": "NASDAQ_NVDA · 3_Annual_2026-01-25 · 3_KPIS_88886",
+      "verbatimQuote": "companyKey=NASDAQ_NVDA | cik=1045810 | periodId=3_Annual_2026-01-25 (reportDate=2026-01-25, fiscalYear=2026) | metricId=3_KPIS_88886 | metricName=Automotive Revenue | metricType=Segment | isRollup=false | value=2349000000 USD | priorPeriod=3_Annual_2025-01-26 value=1694000000 USD",
+      "metrics": [
+        { "label": "FY2026 Revenue", "value": "$2.35B ($2,349M)" },
+        { "label": "FY2025 Revenue", "value": "$1.69B ($1,694M)" },
+        { "label": "YoY Growth", "value": "+38.7%" },
+        { "label": "Share of Total", "value": "1.1%" }
+      ],
+      "observedAt": "2026-12-09T21:58:51Z"
+    },
+    "rcpt-nvda-oem": {
+      "id": "rcpt-nvda-oem",
+      "title": "OEM & Other Revenue (FY2026)",
+      "badge": "Alexandria Fiscal.ai · SEC 10-K",
+      "evidenceTier": "verified",
+      "sourceTool": "alexandria:fiscal-ai/company/segments-and-kpis",
+      "sourceUrl": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0001045810&type=10-K",
+      "sourcePath": "NASDAQ_NVDA · 3_Annual_2026-01-25 · 3_KPIS_50746",
+      "verbatimQuote": "companyKey=NASDAQ_NVDA | cik=1045810 | periodId=3_Annual_2026-01-25 (reportDate=2026-01-25, fiscalYear=2026) | metricId=3_KPIS_50746 | metricName=OEM & Other Revenue | metricType=Segment | isRollup=false | value=619000000 USD | priorPeriod=3_Annual_2025-01-26 value=389000000 USD",
+      "metrics": [
+        { "label": "FY2026 Revenue", "value": "$0.62B ($619M)" },
+        { "label": "FY2025 Revenue", "value": "$0.39B ($389M)" },
+        { "label": "YoY Growth", "value": "+59.1%" },
+        { "label": "Share of Total", "value": "0.3%" }
+      ],
+      "observedAt": "2026-12-09T21:58:51Z"
+    }
+  }
+}
