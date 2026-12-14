@@ -472,6 +472,14 @@ body {
   background-size: 100% 100%, 22px 22px;
 }
 
+.stage-canvas-frame {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  overflow: hidden;
+}
+
 .viewport-canvas {
   display: block;
   width: 100%;
@@ -488,18 +496,120 @@ body {
   display: none;
 }
 
+/* 3D CAD Callout Leader Lines & Floating Labels */
+.callout-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 2;
+  overflow: hidden;
+}
+
+.callout-svg[hidden] {
+  display: none;
+}
+
+.callout-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 3;
+  overflow: hidden;
+}
+
+.callout-layer[hidden] {
+  display: none;
+}
+
+.callout-pill {
+  position: absolute;
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 268px;
+  padding: 4px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(148, 163, 184, 0.32);
+  background-color: rgba(13, 19, 32, 0.88);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  color: var(--fg-primary);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.25;
+  white-space: nowrap;
+  cursor: pointer;
+  transform: translateY(-50%);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.36);
+}
+
+.callout-pill[hidden] {
+  display: none;
+}
+
+.callout-pill:hover {
+  border-color: var(--accent-sky);
+  background-color: rgba(20, 30, 48, 0.96);
+  color: #ffffff;
+  z-index: 5;
+}
+
+.callout-pill.is-selected {
+  border-color: var(--accent-orange);
+  background-color: rgba(34, 21, 13, 0.94);
+  box-shadow: 0 0 0 1px rgba(249, 115, 22, 0.45), 0 5px 16px rgba(0, 0, 0, 0.48);
+  color: #fff7ed;
+  z-index: 4;
+}
+
+.callout-pill.is-unverified {
+  border-style: dashed;
+  border-color: rgba(245, 158, 11, 0.72);
+  color: #fde68a;
+}
+
+.callout-pill.is-unverified.is-selected {
+  border-style: solid;
+  border-color: var(--accent-orange);
+}
+
+.callout-pill-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
+  flex-shrink: 0;
+  border: 1px solid rgba(255, 255, 255, 0.32);
+}
+
+.callout-pill[data-role="core"] .callout-pill-dot {
+  border-radius: 50%;
+}
+
+.callout-pill-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .viewport-hint {
   position: absolute;
-  top: 12px;
-  right: 14px;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 4;
   font-family: var(--font-mono);
-  font-size: 13px;
+  font-size: 12px;
   color: var(--fg-muted);
   pointer-events: none;
   user-select: none;
-  background-color: rgba(9, 13, 20, 0.62);
-  padding: 4px 9px;
+  white-space: nowrap;
+  background-color: rgba(9, 13, 20, 0.72);
+  padding: 4px 10px;
   border-radius: var(--radius-sm);
+  border: 1px solid rgba(148, 163, 184, 0.14);
 }
 
 /* Bottom Floating Control Dock */
@@ -508,10 +618,12 @@ body {
   left: 16px;
   right: 16px;
   bottom: 16px;
+  z-index: 6;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 10px 14px;
   padding: 10px 16px;
   border-radius: var(--radius-lg);
   border: 1px solid var(--border-strong);
@@ -525,8 +637,8 @@ body {
   display: flex;
   align-items: center;
   gap: 12px;
-  flex: 1 1 auto;
-  min-width: 0;
+  flex: 1 1 250px;
+  min-width: 210px;
 }
 
 .dock-label {
@@ -1091,8 +1203,8 @@ body {
 
   .studio-workspace {
     grid-template-columns: minmax(0, 1fr) 360px;
-    height: auto;
-    min-height: calc(100dvh - 108px);
+    height: calc(100dvh - 108px);
+    min-height: 580px;
   }
 }
 
@@ -1175,18 +1287,36 @@ body {
     overflow: visible;
   }
 
-  .viewport-canvas {
+  .stage-canvas-frame {
     height: 340px;
+    flex: none;
+  }
+
+  .viewport-canvas {
+    height: 100%;
   }
 
   .viewport-hint {
     display: none;
   }
 
+  .callout-pill {
+    max-width: 110px;
+    padding: 3px 6px;
+    font-size: 11px;
+    gap: 4px;
+  }
+
+  .callout-pill-dot {
+    width: 6px;
+    height: 6px;
+  }
+
   /* Move control dock cleanly into flow below canvas on mobile so it never clips 3D geometry */
   .control-dock {
     position: static;
     flex-direction: column;
+    flex-wrap: nowrap;
     align-items: stretch;
     gap: 10px;
     margin: 0;
@@ -1198,13 +1328,20 @@ body {
   }
 
   .dock-slider-group {
+    flex: none;
+    min-width: 0;
     flex-wrap: wrap;
   }
 
   .dock-actions {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
     width: 100%;
+  }
+
+  #reset-view-btn {
+    grid-column: 1 / -1;
   }
 
   .dock-btn {

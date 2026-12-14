@@ -72,19 +72,22 @@
       </div>
 
       <div id="viewport-wrap" class="viewport-wrap">
-        <canvas
-          id="cutaway-canvas"
-          class="viewport-canvas"
-          aria-label="Interactive 3D cutaway viewport. Drag to orbit, scroll to zoom, or select a layer button above to inspect its receipt."
-        ></canvas>
-        <canvas
-          id="fallback-canvas"
-          class="viewport-canvas fallback-canvas"
-          hidden
-          aria-label="Interactive 2.5D cutaway viewport fallback. Drag to orbit, scroll to zoom, or select a layer button above to inspect its receipt."
-        ></canvas>
-
-        <div class="viewport-hint" aria-hidden="true">Drag to orbit - Scroll to zoom - Click solid to inspect</div>
+        <div id="stage-canvas-frame" class="stage-canvas-frame">
+          <canvas
+            id="cutaway-canvas"
+            class="viewport-canvas"
+            aria-label="Interactive 3D cutaway viewport. Drag to orbit, scroll to zoom, or select a callout label to inspect its receipt."
+          ></canvas>
+          <canvas
+            id="fallback-canvas"
+            class="viewport-canvas fallback-canvas"
+            hidden
+            aria-label="Interactive 2.5D cutaway viewport fallback. Drag to orbit, scroll to zoom, or select a callout label to inspect its receipt."
+          ></canvas>
+          <svg id="callout-svg" class="callout-svg" aria-hidden="true"></svg>
+          <div id="callout-layer" class="callout-layer" role="group" aria-label="3D cutaway callout labels"></div>
+          <div class="viewport-hint" aria-hidden="true">Drag to orbit - Scroll to zoom - Click solid or label to inspect</div>
+        </div>
 
         <div class="control-dock">
           <div class="dock-slider-group">
@@ -105,6 +108,9 @@
           <div class="dock-actions">
             <button id="cutaway-toggle" type="button" class="dock-btn toggle-btn" aria-pressed="true">
               Cutaway Plane: <span id="cutaway-state-text" class="toggle-state" aria-hidden="true">ON</span>
+            </button>
+            <button id="labels-toggle" type="button" class="dock-btn toggle-btn" aria-pressed="true">
+              Labels: <span id="labels-state-text" class="toggle-state" aria-hidden="true">ON</span>
             </button>
             <button id="reset-view-btn" type="button" class="dock-btn">Reset View</button>
           </div>

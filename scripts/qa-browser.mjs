@@ -149,13 +149,230 @@ async function assertNoHorizontalOverflow(page, label) {
   return metrics;
 }
 
-async function assertSolidReceiptMatches(page, preset, solidId, expectedTierText) {
+async function assertCalloutsValid(page, label, { minVisible, exactVisible = null, checkDockClearance = true } = {}) {
+  const report = await page.evaluate(({ checkDock }) => {
+    const frame = document.getElementById('stage-canvas-frame');
+    const svg = document.getElementById('callout-svg');
+    const dock = document.querySelector('.control-dock');
+    const pills = Array.from(document.querySelectorAll('#callout-layer .callout-pill:not([hidden])'));
+    const polylines = svg ? Array.from(svg.querySelectorAll('polyline')) : [];
+    const circles = svg ? Array.from(svg.querySelectorAll('circle')) : [];
+
+    const frameRect = frame ? frame.getBoundingClientRect() : null;
+    const dockRect = dock && checkDock ? dock.getBoundingClientRect() : null;
+    const rects = pills.map((el) => {
+      const r = el.getBoundingClientRect();
+      return {
+        id: el.dataset.solidId || '',
+        text: (el.textContent || '').trim(),
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+        width: r.width,
+        height: r.height,
+      };
+    });
+
+    const overlaps = [];
+    for (let i = 0; i < rects.length; i++) {
+      for (let j = i + 1; j < rects.length; j++) {
+        const a = rects[i];
+        const b = rects[j];
+        const xOverlap = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+        const yOverlap = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+        if (xOverlap > 0.5 && yOverlap > 0.5) {
+          overlaps.push(`${a.id} <-> ${b.id} (${Math.round(xOverlap)}x${Math.round(yOverlap)}px)`);
+        }
+      }
+    }
+
+    const clipped = [];
+    const dockCollisions = [];
+    const anchorUnderPill = [];
+    const anchorOverlaps = [];
+    const leaderThroughPill = [];
+    const leaderCrossings = [];
+
+    for (const r of rects) {
+      if (
+        frameRect &&
+        (r.left < frameRect.left - 1 ||
+          r.right > frameRect.right + 1 ||
+          r.top < frameRect.top - 1 ||
+          r.bottom > frameRect.bottom + 1)
+      ) {
+        clipped.push(`${r.id} outside frame`);
+      }
+      if (dockRect && dockRect.height > 0 && window.innerWidth > 960) {
+        const xOv = Math.min(r.right, dockRect.right) - Math.max(r.left, dockRect.left);
+        const yOv = Math.min(r.bottom, dockRect.bottom) - Math.max(r.top, dockRect.top);
+        if (xOv > 0.5 && yOv > 0.5) {
+          dockCollisions.push(`${r.id} overlaps dock (${Math.round(yOv)}px)`);
+        }
+      }
+    }
+
+    // Check zero anchor dots sit underneath any visible callout pill, overlap the dock, or overlap each other
+    const anchorCircles = circles
+      .filter((c) => c.getAttribute('data-role') === 'anchor')
+      .map((circle) => ({
+        id: circle.getAttribute('data-solid-id') || '',
+        ax: (frameRect?.left || 0) + Number(circle.getAttribute('cx')),
+        ay: (frameRect?.top || 0) + Number(circle.getAttribute('cy')),
+        r: Number(circle.getAttribute('r')) || 2.6,
+      }));
+    for (const a of anchorCircles) {
+      for (const r of rects) {
+        if (a.ax >= r.left - 1 && a.ax <= r.right + 1 && a.ay >= r.top - 1 && a.ay <= r.bottom + 1) {
+          anchorUnderPill.push(`${a.id} anchor inside pill ${r.id}`);
+        }
+      }
+      if (dockRect && dockRect.height > 0 && window.innerWidth > 960) {
+        if (
+          a.ax + a.r >= dockRect.left &&
+          a.ax - a.r <= dockRect.right &&
+          a.ay + a.r >= dockRect.top &&
+          a.ay - a.r <= dockRect.bottom
+        ) {
+          dockCollisions.push(`${a.id} anchor overlaps dock`);
+        }
+      }
+    }
+    for (let i = 0; i < anchorCircles.length; i++) {
+      for (let j = i + 1; j < anchorCircles.length; j++) {
+        const a = anchorCircles[i];
+        const b = anchorCircles[j];
+        const dist = Math.hypot(a.ax - b.ax, a.ay - b.ay);
+        const minDist = a.r + b.r + 1.5;
+        if (dist < minDist) {
+          anchorOverlaps.push(`${a.id} <-> ${b.id} (${dist.toFixed(1)}px < ${minDist.toFixed(1)}px)`);
+        }
+      }
+    }
+
+    // Check zero pairwise SVG leader-line crossings and zero leader segments passing through any pill
+    const segsOf = (poly) => {
+      const pts = (poly.getAttribute('points') || '')
+        .trim()
+        .split(/\s+/)
+        .map((pair) => {
+          const [x, y] = pair.split(',').map(Number);
+          return { x: (frameRect?.left || 0) + x, y: (frameRect?.top || 0) + y };
+        });
+      const out = [];
+      for (let k = 0; k < pts.length - 1; k++) {
+        out.push([pts[k], pts[k + 1]]);
+      }
+      return out;
+    };
+    const cross2 = (p, q, r) => (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
+    const segsCross = (a, b, c, d) => {
+      const eps = 1e-3;
+      if (
+        Math.max(a.x, b.x) < Math.min(c.x, d.x) - eps ||
+        Math.max(c.x, d.x) < Math.min(a.x, b.x) - eps ||
+        Math.max(a.y, b.y) < Math.min(c.y, d.y) - eps ||
+        Math.max(c.y, d.y) < Math.min(a.y, b.y) - eps
+      ) {
+        return false;
+      }
+      const o1 = cross2(a, b, c);
+      const o2 = cross2(a, b, d);
+      const o3 = cross2(c, d, a);
+      const o4 = cross2(c, d, b);
+      return ((o1 > eps && o2 < -eps) || (o1 < -eps && o2 > eps)) && ((o3 > eps && o4 < -eps) || (o3 < -eps && o4 > eps));
+    };
+    const segHitsRect = (a, b, r) => {
+      const left = r.left + 0.5;
+      const right = r.right - 0.5;
+      const top = r.top + 0.5;
+      const bottom = r.bottom - 0.5;
+      if (left >= right || top >= bottom) return false;
+      const inside = (p) => p.x >= left && p.x <= right && p.y >= top && p.y <= bottom;
+      if (inside(a) || inside(b)) return true;
+      const tl = { x: left, y: top };
+      const tr = { x: right, y: top };
+      const br = { x: right, y: bottom };
+      const bl = { x: left, y: bottom };
+      return segsCross(a, b, tl, tr) || segsCross(a, b, tr, br) || segsCross(a, b, br, bl) || segsCross(a, b, bl, tl);
+    };
+
+    const parsedPolys = polylines.map((poly) => ({
+      id: poly.getAttribute('data-solid-id') || '',
+      segs: segsOf(poly),
+    }));
+    for (const poly of parsedPolys) {
+      for (const [a, b] of poly.segs) {
+        for (const r of rects) {
+          if (segHitsRect(a, b, r)) {
+            leaderThroughPill.push(`${poly.id} leader through pill ${r.id}`);
+          }
+        }
+      }
+    }
+    for (let i = 0; i < parsedPolys.length; i++) {
+      for (let j = i + 1; j < parsedPolys.length; j++) {
+        let hit = false;
+        for (const [a, b] of parsedPolys[i].segs) {
+          for (const [c, d] of parsedPolys[j].segs) {
+            if (segsCross(a, b, c, d)) {
+              hit = true;
+              break;
+            }
+          }
+          if (hit) break;
+        }
+        if (hit) {
+          leaderCrossings.push(`${parsedPolys[i].id} x ${parsedPolys[j].id}`);
+        }
+      }
+    }
+
+    return {
+      pillCount: pills.length,
+      polylineCount: polylines.length,
+      circleCount: circles.length,
+      stateCount: window.__OPENCUTAWAY_STATE__?.visibleCalloutCount ?? -1,
+      overlaps,
+      clipped,
+      dockCollisions,
+      anchorUnderPill,
+      anchorOverlaps,
+      leaderThroughPill,
+      leaderCrossings,
+      sampleTexts: rects.slice(0, 5).map((r) => r.text),
+    };
+  }, { checkDock: checkDockClearance });
+
+  if (exactVisible !== null) {
+    assert.equal(report.pillCount, exactVisible, `${label}: expected exact ${exactVisible} callout pills, got ${report.pillCount}`);
+  } else if (typeof minVisible === 'number') {
+    assert.ok(report.pillCount >= minVisible, `${label}: expected >= ${minVisible} callout pills, got ${report.pillCount}`);
+  }
+  assert.equal(report.polylineCount, report.pillCount, `${label}: SVG leader-line count mismatch (${report.polylineCount} vs ${report.pillCount})`);
+  assert.equal(report.circleCount, report.pillCount * 2, `${label}: SVG anchor dot count mismatch`);
+  assert.equal(report.stateCount, report.pillCount, `${label}: __OPENCUTAWAY_STATE__.visibleCalloutCount mismatch`);
+  assert.deepEqual(report.overlaps, [], `${label}: overlapping callout pills: ${report.overlaps.join(', ')}`);
+  assert.deepEqual(report.clipped, [], `${label}: clipped callout pills: ${report.clipped.join(', ')}`);
+  assert.deepEqual(report.dockCollisions, [], `${label}: dock collisions: ${report.dockCollisions.join(', ')}`);
+  assert.deepEqual(report.anchorUnderPill, [], `${label}: anchors covered by pills: ${report.anchorUnderPill.join(', ')}`);
+  assert.deepEqual(report.anchorOverlaps, [], `${label}: overlapping anchor markers: ${report.anchorOverlaps.join(', ')}`);
+  assert.deepEqual(report.leaderThroughPill, [], `${label}: leader lines through pills: ${report.leaderThroughPill.join(', ')}`);
+  assert.deepEqual(report.leaderCrossings, [], `${label}: crossing leader lines: ${report.leaderCrossings.join(', ')}`);
+  return report;
+}
+
+async function assertSolidReceiptMatches(page, preset, solidId, expectedTierText, { viaCallout = false } = {}) {
   const solid = preset.solids.find((s) => s.id === solidId);
   assert.ok(solid, `Missing solid ${solidId} in preset ${preset.id}`);
   const receipt = preset.receipts[solid.receiptId];
   assert.ok(receipt, `Missing receipt ${solid.receiptId} for solid ${solidId}`);
 
-  const btn = page.locator(`#layer-strip button[data-solid-id="${solidId}"]`);
+  const selector = viaCallout
+    ? `#callout-layer button.callout-pill[data-solid-id="${solidId}"]:not([hidden])`
+    : `#layer-strip button[data-solid-id="${solidId}"]`;
+  const btn = page.locator(selector);
   await btn.waitFor({ state: 'visible', timeout: 10000 });
   await btn.click();
 
@@ -261,12 +478,33 @@ async function runBrowserSuite(engineName, launcher, baseUrl, presets) {
 
     summary.desktopOverflow = await assertNoHorizontalOverflow(page, `${engineName} desktop`);
     summary.canvasStats.repo = await checkCanvasNonBlank(page);
+    summary.callouts = {};
+    summary.callouts.repo = await assertCalloutsValid(page, `${engineName} desktop repo`, { minVisible: 7 });
 
     const initialTitle = await page.locator('#scene-title').textContent();
     assert.equal(initialTitle.trim(), presets['firecrawl-repo'].title);
 
-    // Check a specific layer receipt on firecrawl/firecrawl
-    await assertSolidReceiptMatches(page, presets['firecrawl-repo'], 'fc-interact-core', 'Verified');
+    // Click a 3D callout pill directly on the viewport to verify selection + receipt sync
+    await assertSolidReceiptMatches(page, presets['firecrawl-repo'], 'fc-interact-core', 'Verified', { viaCallout: true });
+
+    // Regression #3: clicking directly on SVG anchor coordinates must select THAT exact solid (not a neighbor)
+    for (const anchorSolidId of ['fc-mcp-ring', 'fc-v2-bus']) {
+      const anchorPt = await page.evaluate((id) => {
+        const frame = document.getElementById('stage-canvas-frame')?.getBoundingClientRect();
+        const dot = document.querySelector(`#callout-svg circle[data-role="anchor"][data-solid-id="${id}"]`);
+        if (!frame || !dot) return null;
+        return {
+          x: frame.left + Number(dot.getAttribute('cx')),
+          y: frame.top + Number(dot.getAttribute('cy')),
+        };
+      }, anchorSolidId);
+      assert.ok(anchorPt, `${engineName}: missing anchor dot for ${anchorSolidId}`);
+      await page.mouse.click(anchorPt.x, anchorPt.y);
+      const pickedId = await page.evaluate(() => window.__OPENCUTAWAY_STATE__.selectedSolidId);
+      assert.equal(pickedId, anchorSolidId, `${engineName}: clicking anchor of ${anchorSolidId} selected ${pickedId}`);
+    }
+    // Restore fc-interact-core selection for consistent desktop screenshot
+    await assertSolidReceiptMatches(page, presets['firecrawl-repo'], 'fc-interact-core', 'Verified', { viaCallout: true });
 
     // Capture Repo desktop screenshot (Chromium + WebKit)
     if (engineName === 'chromium') {
@@ -325,12 +563,123 @@ async function runBrowserSuite(engineName, launcher, baseUrl, presets) {
 
     summary.cutawaySequence = [snapOn1.stateEnabled, snapOff.stateEnabled, snapOn2.stateEnabled];
 
-    // 2 & 5. Switch to NVDA FY26 preset, verify title, solid count, canvas, and click Hyperscale inner core
+    // 4b. Labels toggle: ON -> OFF -> ON (Regression #1: SVG polylines & display MUST actually disappear when OFF)
+    const labelsBtn = page.locator('#labels-toggle');
+    assert.equal(await labelsBtn.getAttribute('aria-pressed'), 'true');
+    await labelsBtn.click();
+    assert.equal(await labelsBtn.getAttribute('aria-pressed'), 'false');
+    const offDom = await page.evaluate(() => {
+      const svg = document.getElementById('callout-svg');
+      return {
+        stateCount: window.__OPENCUTAWAY_STATE__.visibleCalloutCount,
+        polylines: svg ? svg.querySelectorAll('polyline').length : -1,
+        svgHasHidden: svg ? svg.hasAttribute('hidden') : false,
+        svgDisplay: svg ? getComputedStyle(svg).display : '',
+      };
+    });
+    assert.equal(offDom.stateCount, 0);
+    assert.equal(offDom.polylines, 0, `${engineName}: stale SVG polylines remained visible with Labels OFF`);
+    assert.equal(offDom.svgHasHidden, true, `${engineName}: #callout-svg missing hidden attribute when Labels OFF`);
+    assert.equal(offDom.svgDisplay, 'none', `${engineName}: #callout-svg display is not none when Labels OFF`);
+    await labelsBtn.click();
+    assert.equal(await labelsBtn.getAttribute('aria-pressed'), 'true');
+    assert.ok((await page.evaluate(() => window.__OPENCUTAWAY_STATE__.visibleCalloutCount)) >= 7);
+
+    // 4c. Regression #2: orbiting downward 150px must still have 0 crossing leader lines
+    const canvasBox = await page.locator('#cutaway-canvas').boundingBox();
+    assert.ok(canvasBox, 'Canvas bounding box missing for orbit check');
+    const orbitCx = canvasBox.x + canvasBox.width * 0.5;
+    const orbitCy = canvasBox.y + canvasBox.height * 0.5;
+    await page.mouse.move(orbitCx, orbitCy);
+    await page.mouse.down();
+    await page.mouse.move(orbitCx, orbitCy + 150, { steps: 10 });
+    await page.mouse.up();
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    await assertCalloutsValid(page, `${engineName} desktop repo orbited`, { minVisible: 6 });
+
+    // 4d. Regression #6: from default view, zooming in with 10 upward wheel events must cull offscreen solids instead of pinning at y=12
+    await page.locator('#reset-view-btn').click();
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    const countBeforeZoom = await page.evaluate(() => window.__OPENCUTAWAY_STATE__.visibleCalloutCount);
+    await page.mouse.move(orbitCx, orbitCy);
+    for (let z = 0; z < 10; z++) {
+      await page.mouse.wheel(0, -180);
+    }
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    const zoomReport = await page.evaluate(() => {
+      const anchors = Array.from(document.querySelectorAll('#callout-svg circle[data-role="anchor"]'));
+      const pinnedTop = anchors.filter((c) => Number(c.getAttribute('cy')) <= 15).map((c) => c.getAttribute('data-solid-id'));
+      return {
+        visibleCount: window.__OPENCUTAWAY_STATE__.visibleCalloutCount,
+        pinnedTop,
+      };
+    });
+    assert.ok(
+      zoomReport.visibleCount < countBeforeZoom,
+      `${engineName}: zooming in did not cull offscreen callouts (${zoomReport.visibleCount} vs ${countBeforeZoom})`
+    );
+    assert.deepEqual(zoomReport.pinnedTop, [], `${engineName}: offscreen anchors pinned near top edge: ${zoomReport.pinnedTop.join(', ')}`);
+    await page.locator('#reset-view-btn').click();
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+    // 4e. Regression #5: at 961x900 narrow desktop, clicking 90% along Explode slider must NOT toggle Cutaway off
+    await page.setViewportSize({ width: 961, height: 900 });
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    const narrowSliderBox = await page.locator('#explode-slider').boundingBox();
+    assert.ok(narrowSliderBox && narrowSliderBox.width > 40, `${engineName}: narrow desktop slider box missing`);
+    await page.mouse.click(narrowSliderBox.x + narrowSliderBox.width * 0.9, narrowSliderBox.y + narrowSliderBox.height * 0.5);
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    const narrowState = await page.evaluate(() => ({
+      explodePct: window.__OPENCUTAWAY_STATE__.explodePct,
+      cutawayEnabled: window.__OPENCUTAWAY_STATE__.cutawayEnabled,
+    }));
+    assert.ok(narrowState.explodePct >= 82, `${engineName}: 961x900 slider 90% click stuck at ${narrowState.explodePct}`);
+    assert.equal(narrowState.cutawayEnabled, true, `${engineName}: 961x900 slider click accidentally toggled Cutaway OFF`);
+
+    // 4f. Regression (Astra Check #2 S1-3): at 961x700 Firecrawl (72%), zero anchors may sit behind control dock
+    await dragExplodeSlider(page, 72);
+    await page.setViewportSize({ width: 961, height: 700 });
+    await page.locator('#reset-view-btn').click();
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    await assertCalloutsValid(page, `${engineName} desktop repo 961x700`, { minVisible: 4 });
+    const lowestAnchor = await page.evaluate(() => {
+      const frame = document.getElementById('stage-canvas-frame')?.getBoundingClientRect();
+      const dots = Array.from(document.querySelectorAll('#callout-svg circle[data-role="anchor"]'));
+      if (!frame || dots.length === 0) return null;
+      let best = null;
+      for (const dot of dots) {
+        const y = frame.top + Number(dot.getAttribute('cy'));
+        if (!best || y > best.y) {
+          best = {
+            id: dot.getAttribute('data-solid-id') || '',
+            x: frame.left + Number(dot.getAttribute('cx')),
+            y,
+          };
+        }
+      }
+      return best;
+    });
+    assert.ok(lowestAnchor, `${engineName}: missing anchor at 961x700`);
+    await page.mouse.click(lowestAnchor.x, lowestAnchor.y);
+    const after961Click = await page.evaluate(() => ({
+      selectedSolidId: window.__OPENCUTAWAY_STATE__.selectedSolidId,
+      explodePct: window.__OPENCUTAWAY_STATE__.explodePct,
+    }));
+    assert.equal(after961Click.selectedSolidId, lowestAnchor.id, `${engineName}: 961x700 lowest anchor click hit ${after961Click.selectedSolidId} instead of ${lowestAnchor.id}`);
+    assert.equal(after961Click.explodePct, 72, `${engineName}: 961x700 lowest anchor click intercepted by Explode slider (${after961Click.explodePct}%)`);
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await dragExplodeSlider(page, 72);
+    await page.locator('#reset-view-btn').click();
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+    // 2 & 5. Switch to NVDA FY26 preset, verify title, solid count, canvas, all 7 callouts, and click Hyperscale callout
     await page.locator('.preset-btn[data-preset="nvda"]').click();
     await waitForScene(page, presets.nvda.id, presets.nvda.solids.length);
     assert.equal((await page.locator('#scene-title').textContent()).trim(), presets.nvda.title);
     summary.canvasStats.nvda = await checkCanvasNonBlank(page);
-    await assertSolidReceiptMatches(page, presets.nvda, 'nvda-hyperscale-core', 'Verified');
+    summary.callouts.nvda = await assertCalloutsValid(page, `${engineName} desktop nvda`, { exactVisible: 7 });
+    await assertSolidReceiptMatches(page, presets.nvda, 'nvda-hyperscale-core', 'Verified', { viaCallout: true });
 
     if (engineName === 'chromium') {
       const out = path.join(SCREENSHOT_DIR, 'qa_chromium_nvda_desktop.png');
@@ -338,20 +687,68 @@ async function runBrowserSuite(engineName, launcher, baseUrl, presets) {
       summary.screenshots.push(out);
     }
 
-    // Switch to TP53 Cell preset, verify title, solid count, canvas, click Mitochondrion AND Isoform Ring
+    // Switch to TP53 Cell preset, verify title, solid count, canvas, all 8 callouts, click Mitochondrion & Isoform callouts
     await page.locator('.preset-btn[data-preset="tp53"]').click();
     await waitForScene(page, presets.tp53.id, presets.tp53.solids.length);
     assert.equal((await page.locator('#scene-title').textContent()).trim(), presets.tp53.title);
     summary.canvasStats.tp53 = await checkCanvasNonBlank(page);
+    summary.callouts.tp53 = await assertCalloutsValid(page, `${engineName} desktop tp53`, { exactVisible: 8 });
 
-    await assertSolidReceiptMatches(page, presets.tp53, 'tp53-mitochondrion', 'Experimental');
-    await assertSolidReceiptMatches(page, presets.tp53, 'tp53-isoform-ring', 'No Evidence Tag - Unverified');
+    await assertSolidReceiptMatches(page, presets.tp53, 'tp53-mitochondrion', 'Experimental', { viaCallout: true });
+    await assertSolidReceiptMatches(page, presets.tp53, 'tp53-isoform-ring', 'No Evidence Tag - Unverified', { viaCallout: true });
 
     if (engineName === 'chromium') {
       const out = path.join(SCREENSHOT_DIR, 'qa_chromium_tp53_desktop.png');
       await page.screenshot({ path: out, fullPage: false });
       summary.screenshots.push(out);
     }
+
+    // 5a. Regression (Astra Check #2 S1-2): TP53 with Cutaway Plane OFF - clicking every visible anchor (incl. Nuclear Envelope) must select that exact solid
+    await page.locator('#cutaway-toggle').click();
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    await assertCalloutsValid(page, `${engineName} desktop tp53 cutaway-off`, { minVisible: 6 });
+    const tp53OffAnchors = await page.evaluate(() => {
+      const frame = document.getElementById('stage-canvas-frame')?.getBoundingClientRect();
+      if (!frame) return [];
+      return Array.from(document.querySelectorAll('#callout-svg circle[data-role="anchor"]')).map((dot) => ({
+        id: dot.getAttribute('data-solid-id') || '',
+        x: frame.left + Number(dot.getAttribute('cx')),
+        y: frame.top + Number(dot.getAttribute('cy')),
+      }));
+    });
+    assert.ok(
+      tp53OffAnchors.some((a) => a.id === 'tp53-nuclear-envelope'),
+      `${engineName}: expected tp53-nuclear-envelope anchor visible with Cutaway Plane OFF`
+    );
+    for (const anchor of tp53OffAnchors) {
+      await page.mouse.click(anchor.x, anchor.y);
+      const pickedId = await page.evaluate(() => window.__OPENCUTAWAY_STATE__.selectedSolidId);
+      assert.equal(pickedId, anchor.id, `${engineName}: TP53 Cutaway OFF anchor click for ${anchor.id} selected ${pickedId}`);
+    }
+    await page.locator('#cutaway-toggle').click();
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+    // 5a-2. Regression (Astra Check #2 S1-1): at 961x900 TP53, drag right 110px + 6 upward wheel (-180) must have 0 leaderThroughPill
+    await page.setViewportSize({ width: 961, height: 900 });
+    await page.locator('#reset-view-btn').click();
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    const tp53Box = await page.locator('#cutaway-canvas').boundingBox();
+    assert.ok(tp53Box, `${engineName}: missing canvas box for TP53 961x900 check`);
+    const tpCx = tp53Box.x + tp53Box.width * 0.5;
+    const tpCy = tp53Box.y + tp53Box.height * 0.5;
+    await page.mouse.move(tpCx, tpCy);
+    await page.mouse.down();
+    await page.mouse.move(tpCx + 110, tpCy, { steps: 10 });
+    await page.mouse.up();
+    await page.mouse.move(tpCx, tpCy);
+    for (let z = 0; z < 6; z++) {
+      await page.mouse.wheel(0, -180);
+    }
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    await assertCalloutsValid(page, `${engineName} desktop tp53 961x900 zoomed-orbited`, { minVisible: 1 });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.locator('#reset-view-btn').click();
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
 
     assert.deepEqual(consoleErrors, [], `${engineName} desktop console errors: ${consoleErrors.join(' | ')}`);
     assert.deepEqual(pageErrors, [], `${engineName} desktop page errors: ${pageErrors.join(' | ')}`);
@@ -460,9 +857,18 @@ async function runBrowserSuite(engineName, launcher, baseUrl, presets) {
     await mPage.locator('.preset-btn[data-preset="nvda"]').click();
     await waitForScene(mPage, presets.nvda.id, presets.nvda.solids.length);
     await assertSolidReceiptMatches(mPage, presets.nvda, 'nvda-hyperscale-core', 'Verified');
+    summary.callouts.mobileNvda = await assertCalloutsValid(mPage, `${engineName} mobile nvda`, { minVisible: 3, checkDockClearance: false });
 
     summary.mobileOverflow = await assertNoHorizontalOverflow(mPage, `${engineName} mobile`);
     summary.canvasStats.mobileNvda = await checkCanvasNonBlank(mPage);
+
+    // Regression #4: verify TP53 on mobile 390x844 also has zero anchors covered by pills and zero crossings
+    await mPage.locator('.preset-btn[data-preset="tp53"]').click();
+    await waitForScene(mPage, presets.tp53.id, presets.tp53.solids.length);
+    summary.callouts.mobileTp53 = await assertCalloutsValid(mPage, `${engineName} mobile tp53`, { minVisible: 3, checkDockClearance: false });
+    await mPage.locator('.preset-btn[data-preset="nvda"]').click();
+    await waitForScene(mPage, presets.nvda.id, presets.nvda.solids.length);
+    await assertSolidReceiptMatches(mPage, presets.nvda, 'nvda-hyperscale-core', 'Verified');
 
     // Confirm stacked vertical layout on mobile (receipt panel positioned below stage panel)
     const stacked = await mPage.evaluate(() => {
