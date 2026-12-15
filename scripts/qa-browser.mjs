@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { startLocalServer } from '../src/server.mjs';
+import { compileRepoOrUrlScene } from '../src/grounding.mjs';
 
 const require = createRequire(import.meta.url);
 
@@ -29,6 +30,7 @@ const PRESETS_DIR = path.join(REPO_ROOT, 'public', 'presets');
 const SCREENSHOT_DIR = process.env.OPENCUTAWAY_SCREENSHOT_DIR
   ? path.resolve(process.env.OPENCUTAWAY_SCREENSHOT_DIR)
   : path.join(REPO_ROOT, '.qa-screenshots');
+const SCRATCH_SCREENSHOT_DIR = path.join(SCREENSHOT_DIR, 'scratch');
 
 const PRESET_FILES = {
   'firecrawl-repo': 'firecrawl-repo.json',
@@ -437,6 +439,50 @@ async function dragExplodeSlider(page, targetPct) {
   return page.evaluate(() => window.__OPENCUTAWAY_STATE__);
 }
 
+async function assertSceneFramingAndZeroOverlaps(page, label, { checkDockClearance = true, checkOverlaps = true } = {}) {
+  const report = await page.evaluate(({ checkDock }) => {
+    const s = window.__OPENCUTAWAY_STATE__;
+    const frame = document.getElementById('stage-canvas-frame')?.getBoundingClientRect();
+    const dock = document.querySelector('.control-dock')?.getBoundingClientRect();
+    const dockTopLocal =
+      checkDock && dock && frame && dock.height > 0 && window.innerWidth > 960
+        ? Math.round(dock.top - frame.top)
+        : null;
+    return {
+      explodePct: s?.explodePct,
+      cutawayEnabled: s?.cutawayEnabled,
+      explodedOverlapCount: s?.explodedOverlapCount ?? -1,
+      explodedOverlaps: s?.explodedOverlaps ?? [],
+      bounds: s?.sceneViewportBounds ?? null,
+      dockTopLocal,
+    };
+  }, { checkDock: checkDockClearance });
+
+  if (checkOverlaps) {
+    assert.equal(
+      report.explodedOverlapCount,
+      0,
+      `${label}: expected 0 active 3D overlaps, got ${report.explodedOverlapCount}: ${JSON.stringify(report.explodedOverlaps)}`
+    );
+  }
+  assert.ok(report.bounds, `${label}: missing sceneViewportBounds`);
+  assert.ok(
+    report.bounds.minX >= -2 && report.bounds.maxX <= report.bounds.width + 2,
+    `${label}: horizontal 3D frustum clip detected (${JSON.stringify(report.bounds)})`
+  );
+  assert.ok(
+    report.bounds.minY >= -2 && report.bounds.maxY <= report.bounds.height + 2,
+    `${label}: vertical 3D frustum clip detected (${JSON.stringify(report.bounds)})`
+  );
+  if (report.dockTopLocal !== null) {
+    assert.ok(
+      report.bounds.maxY <= report.dockTopLocal + 6,
+      `${label}: 3D geometry clipped behind control dock (maxY=${report.bounds.maxY} > dockTop=${report.dockTopLocal})`
+    );
+  }
+  return report;
+}
+
 async function runBrowserSuite(engineName, launcher, baseUrl, presets) {
   const browser = await launcher.launch({ headless: true });
   const summary = {
@@ -474,10 +520,19 @@ async function runBrowserSuite(engineName, launcher, baseUrl, presets) {
 
     const initialState = await page.evaluate(() => window.__OPENCUTAWAY_STATE__);
     assert.ok(initialState.solidCount >= 5, `${engineName}: expected solidCount >= 5, got ${initialState.solidCount}`);
+    assert.equal(initialState.explodePct, 100, `${engineName}: expected default explodePct === 100 ("Apart"), got ${initialState.explodePct}`);
     summary.rendererMode = initialState.rendererMode;
+
+    const heroHookText = (await page.locator('#hero-hook').textContent())?.trim() || '';
+    assert.ok(
+      heroHookText.includes('Paste any link to X-ray how it works in 3D'),
+      `${engineName}: missing 1-sentence hero hook text (got "${heroHookText}")`
+    );
 
     summary.desktopOverflow = await assertNoHorizontalOverflow(page, `${engineName} desktop`);
     summary.canvasStats.repo = await checkCanvasNonBlank(page);
+    summary.framing = {};
+    summary.framing.repo = await assertSceneFramingAndZeroOverlaps(page, `${engineName} desktop repo 100%`);
     summary.callouts = {};
     summary.callouts.repo = await assertCalloutsValid(page, `${engineName} desktop repo`, { minVisible: 7 });
 
@@ -517,10 +572,52 @@ async function runBrowserSuite(engineName, launcher, baseUrl, presets) {
       summary.screenshots.push(out);
     }
 
-    // 3. Explode slider drag: 0 -> 85 and measure world position spread increase > 1.0
+    // 3. Explode slider drag: verify holdView camera freeze during drag + 0 -> 85 spread delta > 1.0
+    const sliderBox = await page.locator('#explode-slider').boundingBox();
+    assert.ok(sliderBox && sliderBox.width > 20, `${engineName}: missing slider boundingBox for holdView test`);
+    const distBeforeHold = await page.evaluate(() => window.__OPENCUTAWAY_STATE__.orbitDistance);
+    const holdY = sliderBox.y + sliderBox.height * 0.5;
+    await page.mouse.move(sliderBox.x + sliderBox.width * 0.9, holdY);
+    await page.mouse.down();
+    await page.mouse.move(sliderBox.x + sliderBox.width * 0.25, holdY, { steps: 6 });
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    const midDragState = await page.evaluate(() => ({
+      holdView: window.__OPENCUTAWAY_STATE__.holdView,
+      orbitDistance: window.__OPENCUTAWAY_STATE__.orbitDistance,
+    }));
+    assert.equal(midDragState.holdView, true, `${engineName}: expected holdView=true while dragging explode slider`);
+    assert.equal(
+      midDragState.orbitDistance,
+      distBeforeHold,
+      `${engineName}: camera orbitDistance jumped during slider drag (${distBeforeHold} -> ${midDragState.orbitDistance})`
+    );
+    await page.mouse.up();
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    const postDragHold = await page.evaluate(() => window.__OPENCUTAWAY_STATE__.holdView);
+    assert.equal(postDragHold, false, `${engineName}: expected holdView=false after slider pointerup`);
+
+    // 3b. Regression (Astra Check #2 S1-2): 0% -> 100% slider drag without releasing (Cutaway OFF) must expand camera monotonically so 3D never clips behind dock
+    await page.locator('#cutaway-toggle').click();
+    await dragExplodeSlider(page, 0);
+    const dragUpBox = await page.locator('#explode-slider').boundingBox();
+    const dragUpY = dragUpBox.y + dragUpBox.height * 0.5;
+    await page.mouse.move(dragUpBox.x + 8, dragUpY);
+    await page.mouse.down();
+    await page.mouse.move(dragUpBox.x + dragUpBox.width - 6, dragUpY, { steps: 10 });
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    await assertSceneFramingAndZeroOverlaps(page, `${engineName} desktop repo mid-drag 0->100 cutaway-off`, { checkOverlaps: false });
+    await page.mouse.up();
+    await page.locator('#cutaway-toggle').click();
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+
     const stateAt0 = await dragExplodeSlider(page, 0);
     assert.ok(stateAt0.explodePct <= 5, `${engineName}: expected explodePct near 0, got ${stateAt0.explodePct}`);
     const spread0 = computePositionSpread(stateAt0.solidWorldPositions);
+    if (engineName === 'chromium') {
+      const out0 = path.join(SCRATCH_SCREENSHOT_DIR, 'firecrawl-repo_explode_0.png');
+      await page.screenshot({ path: out0, fullPage: false });
+      summary.screenshots.push(out0);
+    }
 
     const stateAt85 = await dragExplodeSlider(page, 85);
     assert.ok(stateAt85.explodePct >= 75, `${engineName}: expected explodePct near 85, got ${stateAt85.explodePct}`);
@@ -533,10 +630,12 @@ async function runBrowserSuite(engineName, launcher, baseUrl, presets) {
     );
     summary.explodeSpreadDelta = spreadDelta;
 
-    // Reset slider to 72 for subsequent clean visual shots
-    await dragExplodeSlider(page, 72);
+    // Reset slider to 100 ("Apart") for subsequent clean visual shots and zero-overlap checks
+    await dragExplodeSlider(page, 100);
+    await page.locator('#reset-view-btn').click();
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
 
-    // 4. Cutaway toggle: ON -> OFF -> ON
+    // 4. Cutaway toggle: ON -> OFF -> ON (and verify 0 overlaps in Cutaway OFF too!)
     const cutawayBtn = page.locator('#cutaway-toggle');
     const getCutawaySnapshot = async () => ({
       ariaPressed: await cutawayBtn.getAttribute('aria-pressed'),
@@ -550,12 +649,15 @@ async function runBrowserSuite(engineName, launcher, baseUrl, presets) {
     assert.equal(snapOn1.stateEnabled, true);
 
     await cutawayBtn.click();
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
     const snapOff = await getCutawaySnapshot();
     assert.equal(snapOff.ariaPressed, 'false');
     assert.equal(snapOff.label, 'OFF');
     assert.equal(snapOff.stateEnabled, false);
+    await assertSceneFramingAndZeroOverlaps(page, `${engineName} desktop repo 100% cutaway-off`);
 
     await cutawayBtn.click();
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
     const snapOn2 = await getCutawaySnapshot();
     assert.equal(snapOn2.ariaPressed, 'true');
     assert.equal(snapOn2.label, 'ON');
@@ -636,8 +738,8 @@ async function runBrowserSuite(engineName, launcher, baseUrl, presets) {
     assert.ok(narrowState.explodePct >= 82, `${engineName}: 961x900 slider 90% click stuck at ${narrowState.explodePct}`);
     assert.equal(narrowState.cutawayEnabled, true, `${engineName}: 961x900 slider click accidentally toggled Cutaway OFF`);
 
-    // 4f. Regression (Astra Check #2 S1-3): at 961x700 Firecrawl (72%), zero anchors may sit behind control dock
-    await dragExplodeSlider(page, 72);
+    // 4f. Regression (Astra Check #2 S1-3): at 961x700 Firecrawl (100%), zero anchors may sit behind control dock
+    await dragExplodeSlider(page, 100);
     await page.setViewportSize({ width: 961, height: 700 });
     await page.locator('#reset-view-btn').click();
     await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
@@ -666,18 +768,34 @@ async function runBrowserSuite(engineName, launcher, baseUrl, presets) {
       explodePct: window.__OPENCUTAWAY_STATE__.explodePct,
     }));
     assert.equal(after961Click.selectedSolidId, lowestAnchor.id, `${engineName}: 961x700 lowest anchor click hit ${after961Click.selectedSolidId} instead of ${lowestAnchor.id}`);
-    assert.equal(after961Click.explodePct, 72, `${engineName}: 961x700 lowest anchor click intercepted by Explode slider (${after961Click.explodePct}%)`);
+    assert.equal(after961Click.explodePct, 100, `${engineName}: 961x700 lowest anchor click intercepted by Explode slider (${after961Click.explodePct}%)`);
+
+    // 4f-2. Regression (Astra Check #1 S1-1): at 1045x800, set Explode to 0% and click 6px inside slider right edge -> Cutaway stays ON & Explode updates
+    await page.setViewportSize({ width: 1045, height: 800 });
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    await dragExplodeSlider(page, 0);
+    const box1045 = await page.locator('#explode-slider').boundingBox();
+    assert.ok(box1045 && box1045.width > 40, `${engineName}: 1045x800 slider box missing`);
+    await page.mouse.click(box1045.x + box1045.width - 6, box1045.y + box1045.height * 0.5);
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    const state1045 = await page.evaluate(() => ({
+      explodePct: window.__OPENCUTAWAY_STATE__.explodePct,
+      cutawayEnabled: window.__OPENCUTAWAY_STATE__.cutawayEnabled,
+    }));
+    assert.equal(state1045.cutawayEnabled, true, `${engineName}: 1045x800 slider right-edge click accidentally toggled Cutaway OFF`);
+    assert.ok(state1045.explodePct >= 80, `${engineName}: 1045x800 slider right-edge click stuck at ${state1045.explodePct}%`);
 
     await page.setViewportSize({ width: 1440, height: 900 });
-    await dragExplodeSlider(page, 72);
+    await dragExplodeSlider(page, 100);
     await page.locator('#reset-view-btn').click();
     await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
 
-    // 2 & 5. Switch to NVDA FY26 preset, verify title, solid count, canvas, all 7 callouts, and click Hyperscale callout
+    // 2 & 5. Switch to NVDA FY26 preset, verify title, solid count, canvas, framing/0 overlaps, all 7 callouts, and click Hyperscale callout
     await page.locator('.preset-btn[data-preset="nvda"]').click();
     await waitForScene(page, presets.nvda.id, presets.nvda.solids.length);
     assert.equal((await page.locator('#scene-title').textContent()).trim(), presets.nvda.title);
     summary.canvasStats.nvda = await checkCanvasNonBlank(page);
+    summary.framing.nvda = await assertSceneFramingAndZeroOverlaps(page, `${engineName} desktop nvda 100%`);
     summary.callouts.nvda = await assertCalloutsValid(page, `${engineName} desktop nvda`, { exactVisible: 7 });
     await assertSolidReceiptMatches(page, presets.nvda, 'nvda-hyperscale-core', 'Verified', { viaCallout: true });
 
@@ -685,13 +803,23 @@ async function runBrowserSuite(engineName, launcher, baseUrl, presets) {
       const out = path.join(SCREENSHOT_DIR, 'qa_chromium_nvda_desktop.png');
       await page.screenshot({ path: out, fullPage: false });
       summary.screenshots.push(out);
+
+      // Capture flush 0% ("Together") diagnostic shot then restore to 100%
+      await dragExplodeSlider(page, 0);
+      const out0 = path.join(SCRATCH_SCREENSHOT_DIR, 'nvda_explode_0.png');
+      await page.screenshot({ path: out0, fullPage: false });
+      summary.screenshots.push(out0);
+      await dragExplodeSlider(page, 100);
+      await page.locator('#reset-view-btn').click();
+      await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
     }
 
-    // Switch to TP53 Cell preset, verify title, solid count, canvas, all 8 callouts, click Mitochondrion & Isoform callouts
+    // Switch to TP53 Cell preset, verify title, solid count, canvas, framing/0 overlaps, all 8 callouts, click Mitochondrion & Isoform callouts
     await page.locator('.preset-btn[data-preset="tp53"]').click();
     await waitForScene(page, presets.tp53.id, presets.tp53.solids.length);
     assert.equal((await page.locator('#scene-title').textContent()).trim(), presets.tp53.title);
     summary.canvasStats.tp53 = await checkCanvasNonBlank(page);
+    summary.framing.tp53 = await assertSceneFramingAndZeroOverlaps(page, `${engineName} desktop tp53 100%`);
     summary.callouts.tp53 = await assertCalloutsValid(page, `${engineName} desktop tp53`, { exactVisible: 8 });
 
     await assertSolidReceiptMatches(page, presets.tp53, 'tp53-mitochondrion', 'Experimental', { viaCallout: true });
@@ -701,11 +829,21 @@ async function runBrowserSuite(engineName, launcher, baseUrl, presets) {
       const out = path.join(SCREENSHOT_DIR, 'qa_chromium_tp53_desktop.png');
       await page.screenshot({ path: out, fullPage: false });
       summary.screenshots.push(out);
+
+      // Capture flush 0% ("Together") diagnostic shot then restore to 100%
+      await dragExplodeSlider(page, 0);
+      const out0 = path.join(SCRATCH_SCREENSHOT_DIR, 'tp53_explode_0.png');
+      await page.screenshot({ path: out0, fullPage: false });
+      summary.screenshots.push(out0);
+      await dragExplodeSlider(page, 100);
+      await page.locator('#reset-view-btn').click();
+      await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
     }
 
-    // 5a. Regression (Astra Check #2 S1-2): TP53 with Cutaway Plane OFF - clicking every visible anchor (incl. Nuclear Envelope) must select that exact solid
+    // 5a. Regression (Astra Check #2 S1-2): TP53 with Cutaway Plane OFF - 0 overlaps + clicking every visible anchor selects that exact solid
     await page.locator('#cutaway-toggle').click();
     await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    await assertSceneFramingAndZeroOverlaps(page, `${engineName} desktop tp53 100% cutaway-off`);
     await assertCalloutsValid(page, `${engineName} desktop tp53 cutaway-off`, { minVisible: 6 });
     const tp53OffAnchors = await page.evaluate(() => {
       const frame = document.getElementById('stage-canvas-frame')?.getBoundingClientRect();
@@ -749,6 +887,52 @@ async function runBrowserSuite(engineName, launcher, baseUrl, presets) {
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.locator('#reset-view-btn').click();
     await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+    // 5a-2b. Regression (Astra Check #1 S1-3): at 1920x800 TP53 100% Apart Cutaway OFF, reset + drag 125px left and 130px down without zooming must NOT clip behind dock
+    await page.setViewportSize({ width: 1920, height: 800 });
+    await page.locator('#cutaway-toggle').click();
+    await page.locator('#reset-view-btn').click();
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    const wideBox = await page.locator('#cutaway-canvas').boundingBox();
+    assert.ok(wideBox, `${engineName}: missing canvas box for TP53 1920x800 orbit check`);
+    const wCx = wideBox.x + wideBox.width * 0.5;
+    const wCy = wideBox.y + wideBox.height * 0.5;
+    await page.mouse.move(wCx, wCy);
+    await page.mouse.down();
+    await page.mouse.move(wCx - 125, wCy + 130, { steps: 10 });
+    await page.mouse.up();
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    await assertSceneFramingAndZeroOverlaps(page, `${engineName} desktop tp53 1920x800 cutaway-off orbited`);
+    await page.locator('#cutaway-toggle').click();
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.locator('#reset-view-btn').click();
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+    // 5a-3. Dynamic compiled URL scene via POST /api/cutaway (real compileRepoOrUrlScene on README.md)
+    if (engineName === 'chromium') {
+      const dynamicReadme = fs.readFileSync(path.join(REPO_ROOT, 'README.md'), 'utf8');
+      const compiledScene = compileRepoOrUrlScene({
+        url: 'https://github.com/PeiSaiYong/opencutaway',
+        markdown: dynamicReadme,
+        observedAt: '2026-12-15T00:00:00Z',
+      });
+      await page.route('**/api/cutaway', (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify(compiledScene),
+        })
+      );
+      await page.locator('#target-input').fill('https://github.com/PeiSaiYong/opencutaway');
+      await page.locator('#inspect-btn').click();
+      await waitForScene(page, compiledScene.id, compiledScene.solids.length);
+      summary.framing.dynamicUrl = await assertSceneFramingAndZeroOverlaps(page, `${engineName} desktop dynamic-url 100%`);
+      summary.callouts.dynamicUrl = await assertCalloutsValid(page, `${engineName} desktop dynamic-url 100%`, { minVisible: 5 });
+      const outDyn = path.join(SCRATCH_SCREENSHOT_DIR, 'dynamic_url_100.png');
+      await page.screenshot({ path: outDyn, fullPage: false });
+      summary.screenshots.push(outDyn);
+      await page.unroute('**/api/cutaway');
+    }
 
     assert.deepEqual(consoleErrors, [], `${engineName} desktop console errors: ${consoleErrors.join(' | ')}`);
     assert.deepEqual(pageErrors, [], `${engineName} desktop page errors: ${pageErrors.join(' | ')}`);
@@ -862,10 +1046,19 @@ async function runBrowserSuite(engineName, launcher, baseUrl, presets) {
     summary.mobileOverflow = await assertNoHorizontalOverflow(mPage, `${engineName} mobile`);
     summary.canvasStats.mobileNvda = await checkCanvasNonBlank(mPage);
 
-    // Regression #4: verify TP53 on mobile 390x844 also has zero anchors covered by pills and zero crossings
+    // Regression #4: verify TP53 on mobile 390x844 (both Cutaway ON and OFF) keeps 3D geometry clear of callout rails and has zero crossings
     await mPage.locator('.preset-btn[data-preset="tp53"]').click();
     await waitForScene(mPage, presets.tp53.id, presets.tp53.solids.length);
     summary.callouts.mobileTp53 = await assertCalloutsValid(mPage, `${engineName} mobile tp53`, { minVisible: 3, checkDockClearance: false });
+    await mPage.locator('#cutaway-toggle').click();
+    await mPage.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    const mobileTp53OffFraming = await assertSceneFramingAndZeroOverlaps(mPage, `${engineName} mobile tp53 cutaway-off`, { checkDockClearance: false });
+    assert.ok(
+      mobileTp53OffFraming.bounds.minX >= 122 && mobileTp53OffFraming.bounds.maxX <= 268,
+      `${engineName} mobile tp53 cutaway-off 3D mesh encroached on callout rails: ${JSON.stringify(mobileTp53OffFraming.bounds)}`
+    );
+    await assertCalloutsValid(mPage, `${engineName} mobile tp53 cutaway-off`, { minVisible: 3, checkDockClearance: false });
+    await mPage.locator('#cutaway-toggle').click();
     await mPage.locator('.preset-btn[data-preset="nvda"]').click();
     await waitForScene(mPage, presets.nvda.id, presets.nvda.solids.length);
     await assertSolidReceiptMatches(mPage, presets.nvda, 'nvda-hyperscale-core', 'Verified');
@@ -911,6 +1104,7 @@ async function main() {
   };
 
   fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
+  fs.mkdirSync(SCRATCH_SCREENSHOT_DIR, { recursive: true });
   const srv = await startLocalServer(0, '127.0.0.1');
 
   try {

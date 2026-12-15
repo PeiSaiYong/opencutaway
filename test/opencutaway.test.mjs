@@ -1,9 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import * as THREE from "../public/vendor/three-0.187.0.min.js";
+import {
+  buildSolidGeometry,
+  computeExplodePlan,
+  cutInTwo,
+  measureActiveOverlaps,
+} from "../public/explode-solver.mjs";
 
 import {
   EVIDENCE_TIERS,
@@ -17,6 +25,7 @@ import {
   compileProteinScene,
   compileRepoOrUrlScene,
   detectTargetMode,
+  fetchUniProtMarkdown,
   formatCurrency,
   isGithubOwnerRepoSlug,
   isSafePublicHttpsUrl,
@@ -732,4 +741,900 @@ test("CLI bin/opencutaway.mjs reports accurate tier breakdown on tp53 preset and
     () => execFileAsync(process.execPath, [CLI_PATH, `https://example.com/${"a".repeat(300)}`, "--json"]),
     (err) => err.code === 2 && String(err.stdout).includes("maximum allowed length"),
   );
+});
+
+const REPO_ROOT = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
+
+test("V2 grounding fixes intro-less H2->H3 provenance, fenced-code & GFM divider hygiene, and non-README GitHub sourcePath", () => {
+  const readmeMd = fs.readFileSync(path.join(REPO_ROOT, "README.md"), "utf8");
+  const scene = compileRepoOrUrlScene({
+    url: "https://github.com/PeiSaiYong/opencutaway",
+    markdown: readmeMd,
+    observedAt: "2026-12-15T00:00:00Z",
+  });
+  assert.equal(validateCutawayScene(scene).ok, true);
+
+  const receipts = Object.values(scene.receipts);
+  const portableCli = receipts.find((r) => r.title.startsWith("Portable CLI Install"));
+  assert.ok(portableCli, "Expected Portable CLI Install receipt from README.md");
+  assert.ok(
+    portableCli.sourcePath.includes("Install as an Agent Skill > Portable CLI Install"),
+    `Expected parent heading preserved, got: ${portableCli.sourcePath}`,
+  );
+  assert.ok(
+    !portableCli.sourcePath.includes("Three Verified Showcase Modes"),
+    `Stale unrelated H2 parent leaked into sourcePath: ${portableCli.sourcePath}`,
+  );
+
+  for (const r of receipts) {
+    assert.ok(
+      !/\|\s*:?-+:?\s*\|/.test(r.verbatimQuote),
+      `GFM table divider leaked into verbatimQuote for "${r.title}": ${r.verbatimQuote}`,
+    );
+    const refMetric = (r.metrics || []).find((m) => m.label === "Referenced");
+    if (refMetric) {
+      assert.ok(
+        !/\b(?:bash|npx skills|npm start)\b/i.test(refMetric.value),
+        `Fenced code block leaked into Referenced metric for "${r.title}": ${refMetric.value}`,
+      );
+    }
+  }
+
+  // Non-README GitHub blob URL must cite the real filename (SECURITY.md), never README.md
+  const secScene = compileRepoOrUrlScene({
+    url: "https://github.com/example/repo/blob/main/SECURITY.md",
+    markdown: "## Disclosure Policy\nReport security bugs privately via GitHub Security Advisories.\n\n## Scope\nCovers production Workers and CLI packages.\n",
+    observedAt: "2026-12-15T00:00:00Z",
+  });
+  assert.equal(validateCutawayScene(secScene).ok, true);
+  for (const r of Object.values(secScene.receipts)) {
+    assert.ok(
+      r.sourcePath.includes("SECURITY.md"),
+      `Expected SECURITY.md in sourcePath, got: ${r.sourcePath}`,
+    );
+    assert.ok(!r.sourcePath.includes("README.md"), `Fabricated README.md path on non-README URL: ${r.sourcePath}`);
+  }
+});
+
+test("V2 worker supports live UniProt protein routing, segmentsPayload Fiscal compile, keyless-first fallback, X-Frame-Options, and IP rate limit", async () => {
+  const uniprotEntry = {
+    entryType: "UniProtKB reviewed (Swiss-Prot)",
+    primaryAccession: "P38398",
+    uniProtkbId: "BRCA1_HUMAN",
+    genes: [{ geneName: { value: "BRCA1" } }],
+    organism: { scientificName: "Homo sapiens", taxonId: 9606 },
+    proteinDescription: {
+      recommendedName: { fullName: { value: "Breast cancer type 1 susceptibility protein" } },
+    },
+    entryAudit: { lastAnnotationUpdateDate: "2026-11-01" },
+    comments: [
+      {
+        commentType: "SUBCELLULAR LOCATION",
+        subcellularLocations: [
+          {
+            location: {
+              value: "Nucleus",
+              evidences: [{ evidenceCode: "ECO:0000269", source: "PubMed", id: "1000001" }],
+            },
+          },
+          {
+            location: {
+              value: "Cytoplasm",
+              evidences: [{ evidenceCode: "ECO:0000269", source: "PubMed", id: "1000002" }],
+            },
+          },
+        ],
+        note: {
+          texts: [{ value: "Localizes to nuclear foci during DNA damage response", evidences: [] }],
+        },
+      },
+    ],
+    uniProtKBCrossReferences: [],
+  };
+
+  let firecrawlCalls = 0;
+  const mockFetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.startsWith("https://rest.uniprot.org/")) {
+      if (u.includes("A0A2R8Y644")) {
+        return new Response(
+          JSON.stringify({
+            ...uniprotEntry,
+            entryType: "UniProtKB unreviewed (TrEMBL)",
+            primaryAccession: "A0A2R8Y644",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json", "X-UniProt-Release": "2026_04" } },
+        );
+      }
+      if (u.includes("INS1")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                ...uniprotEntry,
+                primaryAccession: "P01325",
+                uniProtkbId: "INS1_MOUSE",
+                organism: { scientificName: "Mus musculus", taxonId: 10090 },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json", "X-UniProt-Release": "2026_04" } },
+        );
+      }
+      const payload = u.includes("/search?") ? { results: [uniprotEntry] } : uniprotEntry;
+      return new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { "Content-Type": "application/json", "X-UniProt-Release": "2026_04" },
+      });
+    }
+    if (u.startsWith("https://api.github.com/repos/")) {
+      return new Response(
+        JSON.stringify({
+          full_name: "octocat/Hello-World",
+          description: "Test repo",
+          stargazers_count: 100,
+          forks_count: 10,
+          language: "JavaScript",
+          license: { spdx_id: "MIT" },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (u.includes("api.firecrawl.dev/v2/scrape")) {
+      firecrawlCalls += 1;
+      const auth = init?.headers?.Authorization || "";
+      const body = JSON.parse(init.body || "{}");
+      if (body.url === "https://docs.example.org/fallback" && !auth) {
+        return new Response(JSON.stringify({ success: false, error: "Rate limited" }), {
+          status: 429,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (body.url === "https://docs.example.org/policy-denied" && !auth) {
+        return new Response(JSON.stringify({ success: false, error: "Domain blocked by policy" }), {
+          status: 403,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          success: true,
+          data: {
+            markdown: "## Ingestion\nScrapes public docs.\n## Storage\nWrites structured records.\n",
+            metadata: { sourceURL: body.url, statusCode: 200, creditsUsed: auth ? 2 : 0 },
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response("Not Found", { status: 404 });
+  };
+
+  const handler = createWorkerHandler({
+    fetchImpl: mockFetch,
+    loadPreset: async (id) => ({ ...makeValidScene(), id }),
+  });
+
+  // 1) Live UniProt protein routing (0 credits, X-Frame-Options: DENY, real X-UniProt-Release, 100% verbatim JSON quotes, uniprot:rest-api sourceTool)
+  const rawUniProtJson = JSON.stringify(uniprotEntry);
+  for (const proteinTarget of ["BRCA1", "protein:EGFR"]) {
+    const res = await handler(
+      new Request("https://opencutaway.test/api/cutaway", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target: proteinTarget }),
+      }),
+    );
+    assert.equal(res.status, 200, `Expected 200 for ${proteinTarget}`);
+    assert.equal(res.headers.get("x-frame-options"), "DENY");
+    const scene = await res.json();
+    assert.equal(scene.mode, "protein");
+    assert.equal(scene.creditCost, 0);
+    assert.equal(validateCutawayScene(scene).ok, true);
+    assert.ok(scene.verificationBadge.includes("2026_04"), `Expected real X-UniProt-Release 2026_04, got: ${scene.verificationBadge}`);
+    assert.ok(!scene.verificationBadge.includes("2026_11"), `Fabricated release from lastAnnotationUpdateDate leaked: ${scene.verificationBadge}`);
+    for (const receipt of Object.values(scene.receipts)) {
+      assert.equal(receipt.sourceTool, "uniprot:rest-api");
+      assert.ok(
+        rawUniProtJson.includes(receipt.verbatimQuote),
+        `Expected verbatimQuote "${receipt.verbatimQuote}" to appear verbatim in UniProt JSON response`,
+      );
+    }
+  }
+
+  // 1b) Unreviewed TrEMBL accession & non-human species fallback must be rejected with 422
+  const tremblRes = await handler(
+    new Request("https://opencutaway.test/api/cutaway", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target: "A0A2R8Y644" }),
+    }),
+  );
+  assert.equal(tremblRes.status, 422, "Expected unreviewed TrEMBL accession rejected with 422");
+
+  const mouseRes = await handler(
+    new Request("https://opencutaway.test/api/cutaway", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target: "protein:INS1" }),
+    }),
+  );
+  assert.equal(mouseRes.status, 422, "Expected non-human Mus musculus fallback rejected with 422");
+
+  // 1c) Public GitHub REST API telemetry is used consistently and attributed to github:rest-api (0 credits), NEVER Alexandria
+  const ghRes = await handler(
+    new Request("https://opencutaway.test/api/cutaway", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target: "octocat/Hello-World" }),
+    }),
+  );
+  assert.equal(ghRes.status, 200);
+  const ghScene = await ghRes.json();
+  assert.equal(ghScene.creditCost, 0);
+  assert.ok(!ghScene.verificationBadge.includes("Alexandria"), `GitHub API falsely attributed to Alexandria: ${ghScene.verificationBadge}`);
+  assert.ok(Object.values(ghScene.receipts).every((r) => r.sourceTool === "firecrawl:/v2/scrape+github:rest-api"));
+
+  // 1d) Keyless HTTP 403 policy denial must NEVER fall back to caller's paid X-Firecrawl-Key
+  firecrawlCalls = 0;
+  const deniedRes = await handler(
+    new Request("https://opencutaway.test/api/cutaway", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Firecrawl-Key": "fc-should-not-spend",
+      },
+      body: JSON.stringify({ target: "https://docs.example.org/policy-denied" }),
+    }),
+  );
+  assert.equal(deniedRes.status, 403);
+  assert.equal(firecrawlCalls, 1, "HTTP 403 must not retry with caller X-Firecrawl-Key");
+
+  // 1e) Explicit segmentsPayload on preset alias "NVDA" compiles supplied data instead of returning bundled FY2026 preset
+  const overrideNvdaRes = await handler(
+    new Request("https://opencutaway.test/api/cutaway", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        target: "NVDA",
+        profile: { companyKey: "NASDAQ_NVDA", displayNameEnglish: "NVIDIA Corporation" },
+        segmentsPayload: {
+          reportingCurrency: "USD",
+          segmentGroups: [
+            {
+              title: "Revenue",
+              metrics: [{ metricId: "CUSTOM_REV", metricName: "Custom Segment Revenue", isRollup: false, rollupMetrics: [] }],
+            },
+          ],
+          data: [
+            {
+              periodId: "FY2025",
+              periodType: "Annual",
+              reportDate: "2025-01-26",
+              fiscalYear: 2025,
+              metricsValues: { CUSTOM_REV: 1_234_567 },
+            },
+          ],
+        },
+      }),
+    }),
+  );
+  assert.equal(overrideNvdaRes.status, 200);
+  const overrideNvdaScene = await overrideNvdaRes.json();
+  assert.ok(overrideNvdaScene.title.includes("FY2025"), `Expected supplied FY2025 payload compiled, got: ${overrideNvdaScene.title}`);
+  assert.ok(overrideNvdaScene.subtitle.includes("$1.23M"), `Expected supplied $1.23M revenue, got: ${overrideNvdaScene.subtitle}`);
+
+  // 2) Direct segmentsPayload Fiscal compilation
+  const fiscalRes = await handler(
+    new Request("https://opencutaway.test/api/cutaway", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        target: "ORPH",
+        profile: { companyKey: "NASDAQ_ORPH", displayNameEnglish: "Orphan Corp" },
+        segmentsPayload: {
+          reportingCurrency: "USD",
+          segmentGroups: [
+            {
+              title: "Revenue",
+              metrics: [
+                { metricId: "C1", metricName: "Cloud Revenue", isRollup: false, rollupMetrics: [] },
+                { metricId: "C2", metricName: "Edge Revenue", isRollup: false, rollupMetrics: [] },
+              ],
+            },
+          ],
+          data: [
+            {
+              periodId: "FY2026",
+              periodType: "Annual",
+              reportDate: "2026-01-31",
+              fiscalYear: 2026,
+              metricsValues: { C1: 600_000_000, C2: 400_000_000 },
+            },
+          ],
+        },
+      }),
+    }),
+  );
+  assert.equal(fiscalRes.status, 200);
+  const fiscalScene = await fiscalRes.json();
+  assert.equal(fiscalScene.mode, "ticker");
+  assert.equal(validateCutawayScene(fiscalScene).ok, true);
+
+  // 3) Keyless-first fallback: 429 on keyless retries once with X-Firecrawl-Key
+  firecrawlCalls = 0;
+  const fallbackRes = await handler(
+    new Request("https://opencutaway.test/api/cutaway", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Firecrawl-Key": "fc-fallback-secret",
+      },
+      body: JSON.stringify({ target: "https://docs.example.org/fallback" }),
+    }),
+  );
+  assert.equal(fallbackRes.status, 200);
+  assert.equal(firecrawlCalls, 2, "Expected keyless attempt first followed by X-Firecrawl-Key fallback");
+  const fallbackScene = await fallbackRes.json();
+  assert.equal(fallbackScene.creditCost, 2);
+
+  // 4) Per-IP 429 rate limit cannot be bypassed with X-Firecrawl-Key
+  const rateHandler = createWorkerHandler({ fetchImpl: mockFetch });
+  for (let i = 0; i < 20; i += 1) {
+    const okRes = await rateHandler(
+      new Request("https://opencutaway.test/api/cutaway", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "cf-connecting-ip": "203.0.113.42",
+          "X-Firecrawl-Key": "fc-dummy-bypass-attempt",
+        },
+        body: JSON.stringify({ target: `https://docs.example.org/page-${i}` }),
+      }),
+    );
+    assert.equal(okRes.status, 200, `Request ${i + 1} should succeed`);
+  }
+  const throttled = await rateHandler(
+    new Request("https://opencutaway.test/api/cutaway", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "cf-connecting-ip": "203.0.113.42",
+        "X-Firecrawl-Key": "fc-dummy-bypass-attempt",
+      },
+      body: JSON.stringify({ target: "https://docs.example.org/page-21" }),
+    }),
+  );
+  assert.equal(throttled.status, 429);
+  assert.equal(throttled.headers.get("retry-after"), "60");
+});
+
+function buildSolverEntriesAndMeasure(scene, cutawayEnabled) {
+  const planeSpec = scene.cutawayPlane || { normal: [0, 0, -1], constant: 0.15 };
+  const nArr = Array.isArray(planeSpec.normal) && planeSpec.normal.length === 3 ? planeSpec.normal : [0, 0, -1];
+  const clipNormal = new THREE.Vector3(Number(nArr[0]) || 0, Number(nArr[1]) || 0, Number(nArr[2]) || 0);
+  if (clipNormal.lengthSq() < 1e-6) clipNormal.set(0, 0, -1);
+  clipNormal.normalize();
+  const clipConstant = Number.isFinite(Number(planeSpec.constant)) ? Number(planeSpec.constant) : 0.15;
+
+  const entries = [];
+  for (const solid of scene.solids) {
+    const [px, py, pz] = solid.position || [0, 0, 0];
+    const [rdx, rdy, rdz] = solid.rotationDeg || [0, 0, 0];
+    const rx = THREE.MathUtils.degToRad(Number(rdx) || 0);
+    const ry = THREE.MathUtils.degToRad(Number(rdy) || 0);
+    const rz = THREE.MathUtils.degToRad(Number(rdz) || 0);
+    const geo = buildSolidGeometry(THREE, solid);
+    const canSplit = solid.role === "shell" && Boolean(solid.clippable) && (solid.kind === "box" || solid.kind === "ball");
+    let split = null;
+    if (canSplit) {
+      const worldCutNormal = clipNormal.clone().negate().normalize();
+      const worldLevel = clipConstant - worldCutNormal.dot(new THREE.Vector3(px, py, pz));
+      const invQuat = new THREE.Quaternion().setFromEuler(new THREE.Euler(rx, ry, rz)).invert();
+      const localCutNormal = worldCutNormal.clone().applyQuaternion(invQuat).normalize();
+      const res = cutInTwo(THREE, geo, localCutNormal, worldLevel);
+      if (res.backGeo && res.frontGeo) split = res;
+    }
+
+    if (split) {
+      const makeHalf = (halfGeo) => {
+        const holder = new THREE.Group();
+        holder.position.set(px, py, pz);
+        const rot = new THREE.Group();
+        rot.rotation.set(rx, ry, rz);
+        const mesh = new THREE.Mesh(halfGeo);
+        rot.add(mesh);
+        holder.add(rot);
+        holder.updateMatrixWorld(true);
+        return { holder, mesh };
+      };
+      const back = makeHalf(split.backGeo);
+      const front = makeHalf(split.frontGeo);
+      const backBaseBox = new THREE.Box3().setFromObject(back.mesh);
+      const frontBaseBox = new THREE.Box3().setFromObject(front.mesh);
+      entries.push({
+        solid,
+        isSplitShell: true,
+        backHolder: back.holder,
+        frontHolder: front.holder,
+        meshBack: back.mesh,
+        meshFront: front.mesh,
+        baseBox: backBaseBox.clone().union(frontBaseBox),
+        backBaseBox,
+        frontBaseBox,
+      });
+    } else {
+      const holder = new THREE.Group();
+      holder.position.set(px, py, pz);
+      holder.rotation.set(rx, ry, rz);
+      const mesh = new THREE.Mesh(geo);
+      holder.add(mesh);
+      holder.updateMatrixWorld(true);
+      entries.push({
+        solid,
+        isSplitShell: false,
+        holder,
+        mesh,
+        baseBox: new THREE.Box3().setFromObject(mesh),
+      });
+    }
+  }
+
+  computeExplodePlan(THREE, entries, scene);
+
+  // Move to t = 1 ("100% Apart")
+  for (const entry of entries) {
+    const [px, py, pz] = entry.solid.position || [0, 0, 0];
+    if (entry.isSplitShell) {
+      entry.backHolder.position.set(px + entry.backAway.x, py + entry.backAway.y, pz + entry.backAway.z);
+      entry.frontHolder.position.set(px + entry.frontAway.x, py + entry.frontAway.y, pz + entry.frontAway.z);
+      entry.backHolder.updateMatrixWorld(true);
+      entry.frontHolder.updateMatrixWorld(true);
+    } else {
+      entry.holder.position.set(px + entry.away.x, py + entry.away.y, pz + entry.away.z);
+      entry.holder.updateMatrixWorld(true);
+    }
+  }
+
+  return measureActiveOverlaps(THREE, entries, cutawayEnabled);
+}
+
+test("V2 explode-solver produces watertight cutInTwo caps and zero 3D overlaps at t=1 across all presets and compiled scenes", () => {
+  // 1) cutInTwo produces non-empty closed halves on BoxGeometry and SphereGeometry
+  for (const geo of [new THREE.BoxGeometry(4, 2, 3), new THREE.SphereGeometry(2, 24, 18)]) {
+    const { backGeo, frontGeo } = cutInTwo(THREE, geo, new THREE.Vector3(0, 0, 1), 0.15);
+    assert.ok(backGeo && backGeo.getAttribute("position").count >= 12, "Expected closed backGeo triangles");
+    assert.ok(frontGeo && frontGeo.getAttribute("position").count >= 12, "Expected closed frontGeo triangles");
+    geo.dispose();
+    backGeo.dispose();
+    frontGeo.dispose();
+  }
+
+  // 2) Zero overlaps at t=1 for BOTH Cutaway Plane ON and OFF across all 3 presets + all 3 compilers
+  const presetsDir = path.join(REPO_ROOT, "public", "presets");
+  const scenesToCheck = [
+    ["preset:firecrawl-repo", JSON.parse(fs.readFileSync(path.join(presetsDir, "firecrawl-repo.json"), "utf8"))],
+    ["preset:nvda", JSON.parse(fs.readFileSync(path.join(presetsDir, "nvda.json"), "utf8"))],
+    ["preset:tp53", JSON.parse(fs.readFileSync(path.join(presetsDir, "tp53.json"), "utf8"))],
+    [
+      "compiled:README.md",
+      compileRepoOrUrlScene({
+        url: "https://github.com/PeiSaiYong/opencutaway",
+        markdown: fs.readFileSync(path.join(REPO_ROOT, "README.md"), "utf8"),
+        observedAt: "2026-12-15T00:00:00Z",
+      }),
+    ],
+    [
+      "compiled:fiscal-nvda",
+      compileFiscalSegmentsScene({
+        ticker: "NVDA",
+        profile: { companyKey: "NASDAQ_NVDA", displayNameEnglish: "NVIDIA Corporation", cik: "1045810" },
+        segmentsPayload: {
+          reportingCurrency: "USD",
+          segmentGroups: [
+            {
+              title: "Revenue",
+              metrics: [
+                {
+                  metricId: "DC",
+                  metricName: "Data Center Revenue",
+                  isRollup: true,
+                  rollupMetrics: [
+                    { metricId: "HS", metricLabel: "Hyperscale Revenue" },
+                    { metricId: "AC", metricLabel: "AI Clouds Revenue" },
+                  ],
+                },
+                { metricId: "HS", metricName: "Hyperscale Revenue", isRollup: false },
+                { metricId: "AC", metricName: "AI Clouds Revenue", isRollup: false },
+                { metricId: "GM", metricName: "Gaming Revenue", isRollup: false },
+                { metricId: "AU", metricName: "Automotive Revenue", isRollup: false },
+              ],
+            },
+          ],
+          data: [
+            {
+              periodId: "FY2026",
+              periodType: "Annual",
+              reportDate: "2026-01-25",
+              fiscalYear: 2026,
+              metricsValues: { DC: 193e9, HS: 123e9, AC: 70e9, GM: 16e9, AU: 2.3e9 },
+            },
+          ],
+        },
+        observedAt: "2026-12-15T00:00:00Z",
+      }),
+    ],
+    [
+      "compiled:protein-multi",
+      compileProteinScene({
+        protein: "DYN1",
+        uniprotMarkdown: [
+          "# DYN1 (Q77777, DYN1_HUMAN), Homo sapiens",
+          "Multi-organelle test protein.",
+          "",
+          "Subcellular location",
+          "- Cytoplasm. Experimental [pmid:10000001]",
+          "- Nucleus. Experimental [pmid:10000002]",
+          "- Nucleolus. Experimental [pmid:10000003]",
+          "- Mitochondrion. Experimental [pmid:10000004]",
+          "- Endoplasmic reticulum. Experimental [pmid:10000005]",
+          "- Note: Transient stress localization reported in vitro. No evidence tag",
+          "",
+          "Source: https://www.uniprot.org/uniprotkb/Q77777/entry. Protein data from UniProtKB/Swiss-Prot release 2026_04.",
+        ].join("\n"),
+        observedAt: "2026-12-15T00:00:00Z",
+      }),
+    ],
+  ];
+
+  for (const [name, scene] of scenesToCheck) {
+    assert.equal(validateCutawayScene(scene).ok, true, `${name} failed CutawayScene schema validation`);
+    for (const cutawayEnabled of [true, false]) {
+      const report = buildSolverEntriesAndMeasure(scene, cutawayEnabled);
+      assert.equal(
+        report.count,
+        0,
+        `${name} (cutawayEnabled=${cutawayEnabled}) had ${report.count} overlaps at t=1: ${JSON.stringify(report.pairs)}`,
+      );
+    }
+  }
+});
+
+test("Astra Check #1 regressions: boilerplate H2 grouping, tilde fences, Fiscal duplicate/income guards, and 0% TP53 vertex clearance", () => {
+  // 1) Filtering boilerplate H2 ("## Resources") must NEVER attach its H3 ("### Client SDK") to prior "## Install"
+  const boilerplateRes = compileRepoOrUrlScene({
+    url: "https://docs.example.org/sdk",
+    markdown: "## Install\nDownload the package.\n## Resources\n### Client SDK\nGet the library from npm.\n",
+    observedAt: "2026-12-15T00:00:00Z",
+  });
+  for (const r of Object.values(boilerplateRes.receipts)) {
+    assert.ok(
+      !r.sourcePath.includes("Install > Client SDK"),
+      `Boilerplate parent filtering mis-parented H3: ${r.sourcePath}`,
+    );
+  }
+
+  // 2) Tilde-fenced ~~~md example bullets must never be extracted as real bullet cores
+  const tildeScene = compileRepoOrUrlScene({
+    url: "https://docs.example.org/examples",
+    markdown: [
+      "## Formatting Guide",
+      "Write markdown cleanly with standard fences.",
+      "~~~md",
+      "- **Fake Core Alpha**: Example bullet inside a tilde code fence.",
+      "- **Fake Core Beta**: Second example bullet inside a tilde code fence.",
+      "~~~",
+    ].join("\n"),
+    observedAt: "2026-12-15T00:00:00Z",
+  });
+  assert.equal(tildeScene.solids.length, 1, "Tilde-fenced example bullets must not emit synthetic cores");
+
+  // 3) Duplicate financial metricId must throw 422 instead of double-counting revenue
+  assert.throws(
+    () =>
+      compileFiscalSegmentsScene({
+        ticker: "DUP",
+        profile: { companyKey: "NASDAQ_DUP", displayNameEnglish: "Duplicate Corp" },
+        segmentsPayload: {
+          segmentGroups: [
+            {
+              title: "Revenue",
+              metrics: [
+                { metricId: "rt", metricName: "Services Revenue", isRollup: false, rollupMetrics: [] },
+                { metricId: "rt", metricName: "Services Revenue", isRollup: false, rollupMetrics: [] },
+              ],
+            },
+          ],
+          data: [
+            { periodId: "FY2025", periodType: "Annual", reportDate: "2025-12-31", fiscalYear: 2025, metricsValues: { rt: 1_234_567 } },
+          ],
+        },
+        observedAt: "2026-12-15T00:00:00Z",
+      }),
+    (err) => err.status === 422 && /Duplicate/i.test(err.message),
+  );
+
+  // 4) Operating Income-only payload must throw 422 instead of labeling operating income as Revenue
+  assert.throws(
+    () =>
+      compileFiscalSegmentsScene({
+        ticker: "OPINC",
+        profile: { companyKey: "NASDAQ_OPINC", displayNameEnglish: "Operating Income Only Corp" },
+        segmentsPayload: {
+          segmentGroups: [
+            {
+              title: "Operating Income",
+              metrics: [{ metricId: "op1", metricName: "Retail Operating Income", isRollup: false, rollupMetrics: [] }],
+            },
+          ],
+          data: [
+            { periodId: "FY2025", periodType: "Annual", reportDate: "2025-12-31", fiscalYear: 2025, metricsValues: { op1: 500_000_000 } },
+          ],
+        },
+        observedAt: "2026-12-15T00:00:00Z",
+      }),
+    (err) => err.status === 422,
+  );
+
+  // 5) 0% Together TP53 preset + compileProteinScene: zero ER/mito/centrosome/isoform vertices inside nuclear envelope ellipsoid, and all strictly inside cytoplasm ellipsoid
+  const tp53Preset = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "public", "presets", "tp53.json"), "utf8"));
+  const compiledProtein = compileProteinScene({
+    protein: "DYN1",
+    uniprotMarkdown: [
+      "# DYN1 (Q77777, DYN1_HUMAN), Homo sapiens",
+      "Multi-organelle clearance test.",
+      "Subcellular location",
+      "- Cytoplasm. Experimental [pmid:10000001]",
+      "- Nucleus. Experimental [pmid:10000002]",
+      "- Mitochondrion. Experimental [pmid:10000003]",
+      "- Endoplasmic reticulum. Experimental [pmid:10000004]",
+      "- Centrosome. Experimental [pmid:10000005]",
+      "- Note: Untagged note. No evidence tag",
+    ].join("\n"),
+    observedAt: "2026-12-15T00:00:00Z",
+  });
+
+  for (const [label, scene] of [
+    ["preset:tp53", tp53Preset],
+    ["compiled:protein", compiledProtein],
+  ]) {
+    const cyto = scene.solids.find((s) => /cytoplasm/i.test(s.id));
+    const nuc = scene.solids.find((s) => /nuclear-envelope/i.test(s.id));
+    assert.ok(cyto && nuc, `${label}: missing cytoplasm or nuclear shell`);
+
+    const [cx, cy, cz] = cyto.position;
+    const [crx, cry, crz] = cyto.size;
+    const [nx, ny, nz] = nuc.position;
+    const [nrx, nry, nrz] = nuc.size;
+
+    for (const solid of scene.solids) {
+      if (solid === cyto || solid === nuc || /chromatin|pml/i.test(solid.id)) continue;
+      const geo = buildSolidGeometry(THREE, solid);
+      const mesh = new THREE.Mesh(geo);
+      mesh.position.set(...solid.position);
+      const [rx, ry, rz] = (solid.rotationDeg || [0, 0, 0]).map((d) => THREE.MathUtils.degToRad(d));
+      mesh.rotation.set(rx, ry, rz);
+      mesh.updateMatrixWorld(true);
+      const posAttr = geo.getAttribute("position");
+      const v = new THREE.Vector3();
+      let insideNuc = 0;
+      let outsideCyto = 0;
+      for (let i = 0; i < posAttr.count; i += 1) {
+        v.fromBufferAttribute(posAttr, i).applyMatrix4(mesh.matrixWorld);
+        const dn = ((v.x - nx) / nrx) ** 2 + ((v.y - ny) / nry) ** 2 + ((v.z - nz) / nrz) ** 2;
+        if (dn <= 1.0) insideNuc += 1;
+        const dc = ((v.x - cx) / crx) ** 2 + ((v.y - cy) / cry) ** 2 + ((v.z - cz) / crz) ** 2;
+        if (dc > 1.0 + 1e-3) outsideCyto += 1;
+      }
+      geo.dispose();
+      assert.equal(insideNuc, 0, `${label}: ${solid.id} had ${insideNuc} vertices inside nuclear envelope at t=0`);
+      assert.equal(outsideCyto, 0, `${label}: ${solid.id} had ${outsideCyto} vertices protruding outside cytoplasm at t=0`);
+    }
+  }
+});
+
+test("Astra Check #2 regressions: X-axis split-shell overlap, Margin Lending Revenue, Expenses guard, UniProt primary-gene/P2RY12/isoform provenance, and Markdown edge cases", async () => {
+  // 1) explode-solver: two box shells at X=±2.025 with explodeAxis [1,0,0] and Cutaway OFF must have 0 overlaps at t=1
+  const xStackScene = {
+    schemaVersion: "1.0",
+    id: "x-stack-regression",
+    mode: "repo",
+    title: "X-Axis Split Shell Regression",
+    subtitle: "Tests front-cover isOuterBack: false collision response.",
+    target: "https://example.org/x-stack",
+    verificationBadge: "Keyless /v2/scrape - Verified",
+    creditCost: 0,
+    explodeAxis: [1, 0, 0],
+    cutawayPlane: { normal: [0, 0, -1], constant: 0 },
+    camera: { distance: 13.5, azimuthDeg: 38, elevationDeg: 26 },
+    groups: [
+      { id: "g1", label: "Left Shell", explodeOffset: [-2, 0, 0], order: 1 },
+      { id: "g2", label: "Right Shell", explodeOffset: [2, 0, 0], order: 2 },
+    ],
+    solids: [
+      { id: "sh1", groupId: "g1", kind: "box", label: "Shell 1", role: "shell", evidenceTier: "verified", position: [-2.025, 0, 0], size: [4, 2, 3], color: "#10b981", opacity: 0.3, clippable: true, receiptId: "r1" },
+      { id: "c1", groupId: "g1", kind: "box", label: "Core 1", role: "core", evidenceTier: "verified", position: [-2.025, 0, 0], size: [2, 1, 2], color: "#f97316", opacity: 0.95, clippable: false, receiptId: "r1" },
+      { id: "sh2", groupId: "g2", kind: "box", label: "Shell 2", role: "shell", evidenceTier: "verified", position: [2.025, 0, 0], size: [4, 2, 3], color: "#38bdf8", opacity: 0.3, clippable: true, receiptId: "r2" },
+      { id: "c2", groupId: "g2", kind: "box", label: "Core 2", role: "core", evidenceTier: "verified", position: [2.025, 0, 0], size: [2, 1, 2], color: "#f59e0b", opacity: 0.95, clippable: false, receiptId: "r2" },
+    ],
+    receipts: {
+      r1: { id: "r1", title: "Left", badge: "Test", evidenceTier: "verified", sourceTool: "test", sourceUrl: "https://example.org/x-stack#1", sourcePath: "x", verbatimQuote: "Left shell.", metrics: [], observedAt: "2026-12-15T00:00:00Z" },
+      r2: { id: "r2", title: "Right", badge: "Test", evidenceTier: "verified", sourceTool: "test", sourceUrl: "https://example.org/x-stack#2", sourcePath: "x", verbatimQuote: "Right shell.", metrics: [], observedAt: "2026-12-15T00:00:00Z" },
+    },
+  };
+  assert.equal(buildSolverEntriesAndMeasure(xStackScene, false).count, 0);
+  assert.equal(buildSolverEntriesAndMeasure(xStackScene, true).count, 0);
+
+  // 2) Financial: "Margin Lending Revenue" is preserved under Revenue and Operating Expenses never replace it
+  const brokerScene = compileFiscalSegmentsScene({
+    ticker: "BRKR",
+    profile: { companyKey: "NASDAQ_BRKR", displayNameEnglish: "Brokerage Corp" },
+    segmentsPayload: {
+      segmentGroups: [
+        {
+          title: "Revenue",
+          metrics: [
+            { metricId: "TR", metricName: "Trading Revenue", isRollup: false },
+            { metricId: "ML", metricName: "Margin Lending Revenue", isRollup: false },
+          ],
+        },
+        {
+          title: "Operating Expenses",
+          metrics: [
+            { metricId: "RD", metricName: "Research and Development", isRollup: false },
+            { metricId: "AD", metricName: "Administration", isRollup: false },
+          ],
+        },
+      ],
+      data: [
+        {
+          periodId: "FY2025",
+          periodType: "Annual",
+          reportDate: "2025-12-31",
+          fiscalYear: 2025,
+          metricsValues: { TR: 6_000_000, ML: 4_000_000, RD: 6_000_000, AD: 4_000_000 },
+        },
+      ],
+    },
+    observedAt: "2026-12-15T00:00:00Z",
+  });
+  assert.equal(brokerScene.solids.length, 2);
+  assert.ok(brokerScene.subtitle.includes("$10.00M"), `Expected $10.00M total, got: ${brokerScene.subtitle}`);
+
+  const marginOnlyWithExpenses = compileFiscalSegmentsScene({
+    ticker: "BRKR2",
+    profile: { companyKey: "NASDAQ_BRKR2", displayNameEnglish: "Margin Broker Corp" },
+    segmentsPayload: {
+      segmentGroups: [
+        {
+          title: "Revenue",
+          metrics: [{ metricId: "ML", metricName: "Margin Lending Revenue", isRollup: false }],
+        },
+        {
+          title: "Operating Expenses",
+          metrics: [
+            { metricId: "RD", metricName: "Research and Development", isRollup: false },
+            { metricId: "AD", metricName: "Administration", isRollup: false },
+          ],
+        },
+      ],
+      data: [
+        {
+          periodId: "FY2025",
+          periodType: "Annual",
+          reportDate: "2025-12-31",
+          fiscalYear: 2025,
+          metricsValues: { ML: 4_000_000, RD: 6_000_000, AD: 4_000_000 },
+        },
+      ],
+    },
+    observedAt: "2026-12-15T00:00:00Z",
+  });
+  assert.equal(marginOnlyWithExpenses.solids.length, 1);
+  assert.ok(marginOnlyWithExpenses.subtitle.includes("$4.00M"), `Expenses leaked as revenue: ${marginOnlyWithExpenses.subtitle}`);
+
+  // 3) UniProt: primary gene MST1 outranks synonym STK4; accession-shaped symbol P2RY12 falls back to search; isoform ring cites ONLY isoform quotes
+  const mstFetch = async (url) => {
+    const u = String(url);
+    if (u.includes("/uniprotkb/P2RY12.json")) {
+      return new Response("Not Found", { status: 404 });
+    }
+    if (u.includes("P2RY12")) {
+      return new Response(
+        JSON.stringify({
+          results: [
+            {
+              entryType: "UniProtKB reviewed (Swiss-Prot)",
+              primaryAccession: "Q9H244",
+              uniProtkbId: "P2Y12_HUMAN",
+              genes: [{ geneName: { value: "P2RY12" } }],
+              organism: { scientificName: "Homo sapiens", taxonId: 9606 },
+              comments: [{ commentType: "SUBCELLULAR LOCATION", subcellularLocations: [{ location: { value: "Cell membrane", evidences: [{ evidenceCode: "ECO:0000269", source: "PubMed", id: "111" }] } }] }],
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json", "X-UniProt-Release": "2026_04" } },
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        results: [
+          {
+            entryType: "UniProtKB reviewed (Swiss-Prot)",
+            primaryAccession: "Q13043",
+            uniProtkbId: "STK4_HUMAN",
+            genes: [{ geneName: { value: "STK4" }, synonyms: [{ value: "MST1" }] }],
+            organism: { scientificName: "Homo sapiens", taxonId: 9606 },
+            comments: [{ commentType: "SUBCELLULAR LOCATION", subcellularLocations: [{ location: { value: "Cytoplasm", evidences: [{ evidenceCode: "ECO:0000269" }] } }] }],
+          },
+          {
+            entryType: "UniProtKB reviewed (Swiss-Prot)",
+            primaryAccession: "P26927",
+            uniProtkbId: "HGFL_HUMAN",
+            genes: [{ geneName: { value: "MST1" } }],
+            organism: { scientificName: "Homo sapiens", taxonId: 9606 },
+            comments: [
+              {
+                commentType: "SUBCELLULAR LOCATION",
+                subcellularLocations: [
+                  { location: { value: "Cell membrane", evidences: [{ evidenceCode: "ECO:0000269" }] } },
+                  { location: { value: "Golgi apparatus membrane", evidences: [] } },
+                ],
+              },
+              {
+                commentType: "SUBCELLULAR LOCATION",
+                molecule: "Isoform 2",
+                subcellularLocations: [{ location: { value: "Secreted", evidences: [] } }],
+              },
+            ],
+          },
+        ],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json", "X-UniProt-Release": "2026_04" } },
+    );
+  };
+
+  const mstFetched = await fetchUniProtMarkdown("protein:MST1", { fetchImpl: mstFetch });
+  assert.equal(mstFetched.accession, "P26927", "Primary gene MST1 must outrank synonym STK4");
+  const mstScene = compileProteinScene({
+    protein: mstFetched.protein,
+    uniprotMarkdown: mstFetched.uniprotMarkdown,
+    rawEntries: mstFetched.rawEntries,
+    releaseTag: mstFetched.releaseTag,
+    sourceTool: "uniprot:rest-api",
+    observedAt: "2026-12-15T00:00:00Z",
+    creditCost: 0,
+  });
+  const isoReceipt = mstScene.receipts["rcpt-ring-unverified-isoforms"];
+  assert.ok(isoReceipt, "Expected isoform unverified ring");
+  assert.equal(isoReceipt.verbatimQuote, "Secreted", `Isoform ring must not cite general Golgi note, got: ${isoReceipt.verbatimQuote}`);
+
+  const p2ryFetched = await fetchUniProtMarkdown("protein:P2RY12", { fetchImpl: mstFetch });
+  assert.equal(p2ryFetched.accession, "Q9H244", "Accession-shaped gene symbol P2RY12 must fall back to search");
+
+  // 4) Markdown: 1-char H2 ("## R"), H4 never displacing H3 ("### Python"), and 4-space indented "    ~~~" never opening a fence
+  const rLangScene = compileRepoOrUrlScene({
+    url: "https://docs.example.org/langs",
+    markdown: "## Python\nInstall the wheel.\n## R\n### CRAN\nInstall the R package.\n",
+    observedAt: "2026-12-15T00:00:00Z",
+  });
+  const cranReceipt = Object.values(rLangScene.receipts).find((r) => r.title === "CRAN");
+  assert.ok(cranReceipt?.sourcePath.includes("R > CRAN"), `Expected R > CRAN, got: ${cranReceipt?.sourcePath}`);
+  assert.ok(!cranReceipt?.sourcePath.includes("Python > CRAN"));
+
+  const h4Scene = compileRepoOrUrlScene({
+    url: "https://docs.example.org/formats",
+    markdown: "## Formats\n### JavaScript\n#### Node\nUse NPM.\n### Python\nUse pip.\n",
+    observedAt: "2026-12-15T00:00:00Z",
+  });
+  const h4Titles = Object.values(h4Scene.receipts).map((r) => r.title);
+  assert.ok(h4Titles.includes("JavaScript") && h4Titles.includes("Python"), `H4 displaced genuine H3 sibling: ${h4Titles.join(", ")}`);
+
+  const indentedTildeScene = compileRepoOrUrlScene({
+    url: "https://docs.example.org/deploy",
+    markdown: "## Setup\nIntro.\n\n    ~~~\n\n## Deploy\n### Cloud\nRun production.\n",
+    observedAt: "2026-12-15T00:00:00Z",
+  });
+  const deployTitles = Object.values(indentedTildeScene.receipts).map((r) => r.title);
+  assert.ok(deployTitles.includes("Deploy") && deployTitles.includes("Cloud"), `4-space indented ~~~ suppressed subsequent sections: ${deployTitles.join(", ")}`);
 });

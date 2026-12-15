@@ -1,12 +1,9 @@
 # OpenCutaway
 
-**Zero-hallucination 3D exploded cutaways for GitHub repositories, public company financials, and human proteins - powered by Firecrawl and Alexandria.**
+**Paste any link to X-ray how it works in 3D - every part is backed by a real source quote, or it refuses to render.**
 
-OpenCutaway compiles live primary-source evidence into interactive Three.js 3D cutaway models where **every single solid, translucent shell, and nested core is pinned to a verified source receipt**.
-Toggle the **Cutaway Plane** to slice translucent outer housings open and inspect internal cores, drag **Explode Layers (0-100%)** to separate the stack cleanly, and click any block to read its verbatim primary-source quote, metrics, and `https://` citation.
-
-Need full interactive visual storytelling and spatial drawing canvases beyond cutaways?
-Explore [AeroStage](https://stage.aero-lab.ai/draw).
+OpenCutaway compiles live primary-source evidence from Firecrawl, Alexandria, and UniProtKB/Swiss-Prot into interactive Three.js 3D exploded cutaways where **every shell, nested core, and connector is schema-locked to a verbatim `https://` source receipt**.
+Drag **Explode Layers (`Together` <-> `Apart`)** to pull overlapping parts cleanly into zero-overlap 3D space with closed-cap split shells (`cutInTwo`), toggle **Cutaway Plane** or **Labels**, and click any 3D solid or floating CAD callout to inspect its verbatim quote and primary link.
 
 ---
 
@@ -15,15 +12,19 @@ Explore [AeroStage](https://stage.aero-lab.ai/draw).
 No signup, no API key, and zero npm dependencies required (Node.js 20+):
 
 ```bash
-# Scrape and compile any public GitHub repo or docs URL into a receipt-pinned cutaway
+# Scrape and compile any public GitHub repo or docs URL into a receipt-pinned cutaway (0 credits)
 npx opencutaway https://github.com/firecrawl/firecrawl
 
-# Emit validated CutawayScene v1.0 JSON for downstream agents or pipelines
-npx opencutaway https://github.com/firecrawl/firecrawl --json
+# Compile any human protein live from UniProtKB/Swiss-Prot (0 credits, 0 API keys)
+npx opencutaway BRCA1
+npx opencutaway protein:EGFR --json
 
-# Inspect bundled Alexandria & UniProt presets from the CLI
+# Inspect bundled Alexandria & UniProt showcase presets
 npx opencutaway --preset nvda
-npx opencutaway --preset tp53
+npx opencutaway --preset tp53 --out ./tp53-scene.json
+
+# Compile structured Fiscal.ai company segment JSON captured via the Agent Skill
+npx opencutaway --fiscal-json ./company-segments.json --json
 ```
 
 Run the interactive 3D CAD Studio locally:
@@ -39,40 +40,22 @@ npm start
 
 ## Architecture Flow
 
-Every target passes through an SSRF-guarded grounding pipeline and a strict schema validator before a single Three.js mesh is rendered.
-Any solid missing a matching `https://` receipt and verbatim quote is rejected hard at compile time.
+Every target passes through an SSRF-guarded grounding pipeline, a strict anti-hallucination schema validator (`src/schema.mjs`), and a deterministic stage-computed 3D explosion solver (`public/explode-solver.mjs`) before rendering.
+Any solid missing a matching `https://` receipt and verbatim quote is rejected hard before a single mesh appears.
 
 ```mermaid
 flowchart LR
-    Target["User Target (Repo URL / Ticker / Protein)"] --> Guard["SSRF Guard & Mode Classifier"]
+    Target["User Target (URL / Protein / Fiscal JSON)"] --> Guard["SSRF Guard & Mode Classifier"]
     Guard -->|"Public URL (0 credits)"| Scrape["Firecrawl Keyless /v2/scrape"]
-    Guard -->|"Ticker / Repo / Protein (1-60 credits)"| Alex["Firecrawl Alexandria (GitHub / Fiscal.ai / UniProt)"]
+    Guard -->|"Live Protein (0 credits)"| UniProt["UniProtKB/Swiss-Prot REST API"]
+    Guard -->|"Structured Segments"| Fiscal["Alexandria Fiscal.ai / --fiscal-json"]
     Scrape --> Compiler["Deterministic Cutaway Compiler"]
-    Alex --> Compiler
+    UniProt --> Compiler
+    Fiscal --> Compiler
     Compiler --> Validator["validateCutawayScene (Zero Uncited Solids)"]
-    Validator -->|"CutawayScene v1.0 JSON"| Studio["Three.js 3D CAD Studio (Cutaway Plane + Explode + Receipt Drawer)"]
+    Validator -->|"CutawayScene v1.0 JSON"| Solver["Closed-Cap cutInTwo + Zero-Overlap Explode Solver"]
+    Solver --> Studio["Three.js 3D CAD Studio + Callout Leader Lines + Receipt Drawer"]
     Validator -->|"--json / Table"| CLI["CLI & Agent Pipelines"]
-```
-
-```text
-  URL / Ticker / Protein
-          |
-          v
-  [ SSRF Guard & Mode Router ]
-       |                |
-  (0 credits)     (1-60 credits)
-  Keyless /v2     Alexandria Providers
-   /scrape        (GitHub, Fiscal.ai, UniProt)
-       |                |
-       +-------+--------+
-               v
-  [ Deterministic Cutaway Compiler ]
-               |
-               v
-  [ validateCutawayScene Gate ] ---> rejects any uncited solid or non-https URL
-               |
-               v
-  [ Interactive Three.js Studio + Receipt Drawer ]
 ```
 
 ---
@@ -114,19 +97,19 @@ Save [`SKILL.md`](./SKILL.md) directly into your team's Firecrawl skill library 
 
 ---
 
-## Firecrawl Credit Cost Breakdown
+## Firecrawl Credit Cost & Live Source Breakdown
 
 OpenCutaway never embeds server-side API keys and never bills hidden background retries.
 
-| Workflow | Provider / Endpoint | Credit Cost | Auth Required |
+| Workflow | Provider / Endpoint | Credit Cost | Auth / Input |
 | :--- | :--- | :--- | :--- |
-| Public GitHub repo or docs URL | `POST https://api.firecrawl.dev/v2/scrape` (Keyless) | **0 credits** (Firecrawl Keyless tier; subject to published per-IP daily rate limits) | None |
+| Public GitHub repo or docs URL (web studio & CLI) | `POST https://api.firecrawl.dev/v2/scrape` (Keyless) + public GitHub repo metadata | **0 credits** (Firecrawl Keyless tier; subject to published per-IP daily rate limits) | None (`X-Firecrawl-Key` optional fallback only if keyless hits rate limits) |
+| Live protein cellular cutaway (`BRCA1`, `P00533`, `protein:EGFR`) | Public UniProtKB/Swiss-Prot REST API (`rest.uniprot.org`, CC BY 4.0) | **0 credits** | None |
 | Bundled showcase presets (`firecrawl-repo`, `nvda`, `tp53`) | Static validated JSON (`public/presets/*.json`) | **0 credits** | None |
-| Live protein cellular cutaway | `firecrawl_research_lookup_protein` (UniProtKB/Swiss-Prot) | **1 credit** | Optional `X-Firecrawl-Key` (session memory only) |
-| Live GitHub repository telemetry | `alexandria:github-com/repositories/repo` | **5 credits** | Optional `X-Firecrawl-Key` (session memory only) |
-| Live public company segment cutaway | `alexandria:fiscal-ai/company/profile` (30) + `company/segments-and-kpis` (30) | **60 credits** | Optional `X-Firecrawl-Key` (session memory only) |
+| Custom public company segments (`AAPL`, `ASML`, etc.) | Agent Skill + Alexandria `fiscal-ai/company/profile` (30) + `segments-and-kpis` (30), compiled via `POST /api/cutaway` (`segmentsPayload`) or `opencutaway --fiscal-json` | **60 Firecrawl credits** via Alexandria MCP | Firecrawl MCP / Agent Skill |
+| Agent-side Firecrawl protein / GitHub Alexandria lookups | `firecrawl_research_lookup_protein` (1) / `alexandria:github-com/repositories/repo` (5) | **1-5 Firecrawl credits** via MCP | Firecrawl MCP / Agent Skill |
 
-When entering a Firecrawl API key in the web studio's optional drawer, the key stays strictly in browser memory for that session (`X-Firecrawl-Key` header) and is never written to `localStorage` or server logs.
+When entering a Firecrawl API key in the web studio's optional drawer, keyless `0`-credit `/v2/scrape` still runs first and the session key is only used as a transient fallback (`X-Firecrawl-Key` in tab memory only; never written to `localStorage` or server logs).
 
 ---
 
@@ -134,10 +117,13 @@ When entering a Firecrawl API key in the web studio's optional drawer, the key s
 
 OpenCutaway ships as a zero-dependency Node.js CLI/server plus a Cloudflare Worker (`wrangler.jsonc`):
 
-- `GET /api/health` - Service health status (`{ ok: true, service: "opencutaway", version: "0.1.0" }`).
+- `GET /api/health` - Service health status (`{ ok: true, service: "opencutaway", version: "0.2.0" }`).
 - `GET /api/presets` - List bundled verified presets (`firecrawl-repo`, `nvda`, `tp53`).
 - `GET /api/presets/:id` - Fetch a validated `CutawayScene` JSON preset.
-- `POST /api/cutaway` - Compile `{ "target": "https://..." }` via SSRF-guarded keyless Firecrawl `/v2/scrape` (or match bundled presets).
+- `POST /api/cutaway` - Compile public `https://` URLs via keyless Firecrawl `/v2/scrape`, live proteins (`BRCA1`, `protein:EGFR`, `P00533`) via UniProtKB REST, structured Fiscal.ai `{ target, profile, segmentsPayload }` JSON, or bundled presets.
+
+Need full interactive visual storytelling and spatial drawing canvases beyond cutaways?
+Explore [AeroStage](https://stage.aero-lab.ai/draw).
 
 Run the unit test suite locally:
 

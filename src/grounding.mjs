@@ -438,18 +438,65 @@ function cleanMarkdownLine(line) {
   );
 }
 
+function matchFenceOpen(rawLine) {
+  // CommonMark: code fences allow at most 0-3 leading spaces (4+ spaces is an indented code block, not a fence)
+  const m = String(rawLine || "").match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+  if (!m) return null;
+  const ch = m[1][0];
+  const len = m[1].length;
+  // CommonMark: backtick fence info strings cannot contain backticks
+  if (ch === "`" && m[2].includes("`")) return null;
+  return { ch, len };
+}
+
+function isFenceClose(rawLine, fence) {
+  if (!fence) return false;
+  const re =
+    fence.ch === "`"
+      ? new RegExp(`^ {0,3}\`{${fence.len},}\\s*$`)
+      : new RegExp(`^ {0,3}~{${fence.len},}\\s*$`);
+  return re.test(String(rawLine || ""));
+}
+
+function stripFencedCodeBlocks(rawText) {
+  const lines = String(rawText || "").split(/\r?\n/);
+  const kept = [];
+  let fence = null;
+  for (const rawLine of lines) {
+    if (!fence) {
+      const opened = matchFenceOpen(rawLine);
+      if (opened) {
+        fence = opened;
+        continue;
+      }
+      kept.push(rawLine);
+    } else if (isFenceClose(rawLine, fence)) {
+      fence = null;
+    }
+  }
+  return kept.join("\n");
+}
+
 function extractVerbatimSnippet(rawBody, fallbackText = "") {
   const lines = String(rawBody || "").split(/\r?\n/);
   const prose = [];
-  let inFence = false;
+  let fence = null;
 
   for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
-    if (trimmed.startsWith("```")) {
-      inFence = !inFence;
+    if (!fence) {
+      const opened = matchFenceOpen(rawLine);
+      if (opened) {
+        fence = opened;
+        continue;
+      }
+    } else {
+      if (isFenceClose(rawLine, fence)) {
+        fence = null;
+      }
       continue;
     }
-    if (inFence || !trimmed) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
       continue;
     }
     if (/^\[Permalink:/i.test(trimmed)) {
@@ -459,7 +506,7 @@ function extractVerbatimSnippet(rawBody, fallbackText = "") {
     if (/^\[[^\]]+\]:\s*\S+/.test(trimmed)) {
       continue;
     }
-    if (/^(\*\s*){3,}$|^(-+\s*){3,}$|^(_+\s*){3,}$|^\|[\s:-]+\|$/.test(trimmed)) {
+    if (/^(\*\s*){3,}$|^(-+\s*){3,}$|^(_+\s*){3,}$|^\|\s*:?-{2,}:?(?:\s*\|\s*:?-{2,}:?)*\s*\|?$/.test(trimmed)) {
       continue;
     }
     const cleaned = cleanMarkdownLine(trimmed.replace(/^[-*+]\s+/, "").replace(/^>\s*/, ""));
@@ -476,7 +523,8 @@ function extractVerbatimSnippet(rawBody, fallbackText = "") {
 }
 
 function extractCodeTokens(rawBody) {
-  const matches = String(rawBody || "").match(/`([^`]{2,48})`/g) || [];
+  const withoutFences = stripFencedCodeBlocks(rawBody);
+  const matches = withoutFences.match(/`([^`\r\n]{2,48})`/g) || [];
   const unique = [];
   for (const token of matches) {
     const clean = token.slice(1, -1).trim();
@@ -488,6 +536,61 @@ function extractCodeTokens(rawBody) {
     }
   }
   return unique;
+}
+
+function extractBulletSubsections(rawBody, parentLevel, anchorUrl) {
+  const lines = String(rawBody || "").split(/\r?\n/);
+  const bullets = [];
+  let fence = null;
+
+  for (const rawLine of lines) {
+    if (!fence) {
+      const opened = matchFenceOpen(rawLine);
+      if (opened) {
+        fence = opened;
+        continue;
+      }
+    } else {
+      if (isFenceClose(rawLine, fence)) {
+        fence = null;
+      }
+      continue;
+    }
+    const bulletMatch = rawLine.match(/^\s{0,2}[-*+]\s+(.+)$/);
+    if (!bulletMatch) continue;
+    const rawItem = bulletMatch[1].trim();
+    if (!rawItem || /^\[Permalink:/i.test(rawItem)) continue;
+
+    const cleanFull = cleanMarkdownLine(rawItem);
+    if (cleanFull.length < 18) continue;
+
+    const boldLead = rawItem.match(/^\*\*([^*]{3,56})\*\*/);
+    const colonLead = cleanFull.match(/^([^:]{3,48}):\s+/);
+    const dashLead = cleanFull.match(/^([^-]{3,48})\s+-\s+/);
+    let title = boldLead
+      ? cleanHeadingTitle(boldLead[1].replace(/[:\-]+$/, ""))
+      : colonLead
+        ? cleanHeadingTitle(colonLead[1])
+        : dashLead
+          ? cleanHeadingTitle(dashLead[1])
+          : cleanHeadingTitle(cleanFull.split(/\s+/).slice(0, 5).join(" "));
+
+    if (!title || title.length < 3) continue;
+    if (bullets.some((b) => b.title.toLowerCase() === title.toLowerCase())) continue;
+
+    bullets.push({
+      level: Math.min(4, (parentLevel || 2) + 1),
+      title: truncateText(title, 56),
+      snippet: truncateText(cleanFull, 560),
+      wordCount: cleanFull.split(/\s+/).filter(Boolean).length,
+      tokens: extractCodeTokens(rawItem),
+      anchorUrl,
+      isBulletCore: true,
+    });
+    if (bullets.length >= 2) break;
+  }
+
+  return bullets.length >= 2 ? bullets : [];
 }
 
 function isSameOriginSafeHttps(candidateUrl, baseOrigin) {
@@ -511,34 +614,41 @@ function parseMarkdownSections(markdown, baseUrl) {
     rawLines: [],
     anchorUrl: baseUrl,
   };
-  let inFence = false;
+  let fence = null;
 
   for (const line of lines) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith("```")) {
-      inFence = !inFence;
+    if (!fence) {
+      const opened = matchFenceOpen(line);
+      if (opened) {
+        fence = opened;
+        current.rawLines.push(line);
+        continue;
+      }
+    } else {
+      if (isFenceClose(line, fence)) {
+        fence = null;
+      }
       current.rawLines.push(line);
       continue;
     }
-    if (!inFence) {
-      const headingMatch = line.match(/^(#{1,4})\s+(.+?)\s*$/);
-      if (headingMatch) {
-        if (current.title || current.rawLines.length > 0) {
-          sections.push(current);
-        }
-        current = {
-          level: headingMatch[1].length,
-          title: cleanHeadingTitle(headingMatch[2]),
-          rawLines: [],
-          anchorUrl: baseUrl,
-        };
-        continue;
+    const trimmed = line.trim();
+    const headingMatch = line.match(/^(#{1,4})\s+(.+?)\s*$/);
+    if (headingMatch) {
+      if (current.title || current.rawLines.length > 0) {
+        sections.push(current);
       }
-      const permalinkMatch = trimmed.match(/^\[Permalink:[^\]]*\]\((https:\/\/[^)\s]+)\)/i);
-      if (permalinkMatch && isSameOriginSafeHttps(permalinkMatch[1], baseOrigin)) {
-        current.anchorUrl = permalinkMatch[1];
-        continue;
-      }
+      current = {
+        level: headingMatch[1].length,
+        title: cleanHeadingTitle(headingMatch[2]),
+        rawLines: [],
+        anchorUrl: baseUrl,
+      };
+      continue;
+    }
+    const permalinkMatch = trimmed.match(/^\[Permalink:[^\]]*\]\((https:\/\/[^)\s]+)\)/i);
+    if (permalinkMatch && isSameOriginSafeHttps(permalinkMatch[1], baseOrigin)) {
+      current.anchorUrl = permalinkMatch[1];
+      continue;
     }
     current.rawLines.push(line);
   }
@@ -547,25 +657,48 @@ function parseMarkdownSections(markdown, baseUrl) {
     sections.push(current);
   }
 
-  return sections
-    .map((sec) => {
-      const rawBody = sec.rawLines.join("\n");
-      const snippet = extractVerbatimSnippet(rawBody, "");
-      const wordCount = rawBody
-        .replace(/```[\s\S]*?```/g, " ")
-        .split(/\s+/)
-        .filter(Boolean).length;
-      return {
-        level: sec.level,
-        title: sec.title,
-        rawBody,
-        snippet,
-        wordCount,
-        tokens: extractCodeTokens(rawBody),
-        anchorUrl: isSameOriginSafeHttps(sec.anchorUrl, baseOrigin) ? sec.anchorUrl : baseUrl,
-      };
-    })
-    .filter((sec) => sec.title.length >= 2 && sec.snippet.length > 0);
+  const mapped = sections.map((sec) => {
+    const rawBody = sec.rawLines.join("\n");
+    const snippet = extractVerbatimSnippet(rawBody, "");
+    const wordCount = stripFencedCodeBlocks(rawBody)
+      .split(/\s+/)
+      .filter(Boolean).length;
+    return {
+      level: sec.level,
+      title: sec.title,
+      rawBody,
+      snippet,
+      wordCount,
+      tokens: extractCodeTokens(rawBody),
+      anchorUrl: isSameOriginSafeHttps(sec.anchorUrl, baseOrigin) ? sec.anchorUrl : baseUrl,
+    };
+  });
+
+  // Preserve intro-less parent headings (including 1-char real titles like "## R" or "## C") so children keep their true parent
+  for (let i = 0; i < mapped.length; i += 1) {
+    const sec = mapped[i];
+    if (sec.title.length < 1 || sec.snippet.length > 0) continue;
+    const childSnippets = [];
+    let childWords = 0;
+    let firstChildAnchor = "";
+    for (let j = i + 1; j < mapped.length; j += 1) {
+      if (mapped[j].level <= sec.level) break;
+      if (mapped[j].snippet.length > 0) {
+        childSnippets.push(mapped[j].snippet);
+        childWords += mapped[j].wordCount;
+        if (!firstChildAnchor) firstChildAnchor = mapped[j].anchorUrl;
+      }
+    }
+    if (childSnippets.length > 0) {
+      sec.snippet = truncateText(childSnippets[0], 560);
+      if (sec.wordCount === 0) sec.wordCount = childWords;
+      if (sec.anchorUrl === baseUrl && firstChildAnchor) {
+        sec.anchorUrl = firstChildAnchor;
+      }
+    }
+  }
+
+  return mapped.filter((sec) => sec.title.length >= 1 && sec.snippet.length > 0);
 }
 
 function normalizeRepoMeta(repoMeta) {
@@ -585,6 +718,7 @@ function normalizeRepoMeta(repoMeta) {
     pushedAt: r.pushed_at ? String(r.pushed_at) : "",
     homepage: r.homepage && isSafePublicHttpsUrl(r.homepage) ? r.homepage : "",
     topics: Array.isArray(r.topics) ? r.topics.slice(0, 6).map(String) : [],
+    source: r.source || repoMeta.source || "",
   };
 }
 
@@ -613,20 +747,20 @@ export function compileRepoOrUrlScene({
   const mode = detectTargetMode(url) === "repo" ? "repo" : "url";
   const meta = normalizeRepoMeta(repoMeta);
   const pathParts = parsedUrl.pathname.split("/").filter(Boolean);
+  const isRepoReadmeUrl =
+    mode === "repo" && (pathParts.length === 2 || /\/readme(?:\.md)?$/i.test(parsedUrl.pathname));
   const repoSlug =
     meta?.fullName ||
     (mode === "repo" && pathParts.length >= 2 ? `${pathParts[0]}/${pathParts[1]}` : parsedUrl.hostname);
 
   const sections = parseMarkdownSections(markdown, url);
-  const meaningful = sections.filter((sec) => !BOILERPLATE_HEADING_RE.test(sec.title));
-  const usable = meaningful.length >= 1 ? meaningful : sections;
 
   const fallbackParagraphs = String(markdown || "")
     .split(/\n{2,}/)
     .map((block) => extractVerbatimSnippet(block, ""))
     .filter((text) => text.length > 0);
 
-  if (usable.length === 0 && fallbackParagraphs.length === 0 && !meta?.description) {
+  if (sections.length === 0 && fallbackParagraphs.length === 0 && !meta?.description) {
     const err = new Error(
       "Scraped page returned empty or unreadable markdown; refusing to emit fabricated receipts.",
     );
@@ -642,7 +776,9 @@ export function compileRepoOrUrlScene({
     sceneTarget = compactOriginPath.length <= 300 ? compactOriginPath : parsedUrl.origin.slice(0, 300);
   }
 
-  const h1 = usable.find((sec) => sec.level === 1);
+  const h1 =
+    sections.find((sec) => sec.level === 1 && !BOILERPLATE_HEADING_RE.test(sec.title)) ||
+    sections.find((sec) => sec.level === 1);
   const sceneTitle = truncateText(
     mode === "repo"
       ? `${repoSlug} Architecture Cutaway`
@@ -657,34 +793,53 @@ export function compileRepoOrUrlScene({
     200,
   );
 
-  // Build hierarchical groups strictly from real headings (no fabricated H3 cores).
+  // Build hierarchical groups FIRST on unfiltered sections so H3 children never attach to unrelated prior H2 parents
+  // when an intermediate boilerplate H2 (e.g. "## Resources") is filtered out.
   const structuredGroups = [];
-  if (usable.length > 0) {
-    const nonH1Sections = usable.filter((sec) => sec.level > 1);
-    const skipH1 = nonH1Sections.length >= 3;
+  if (sections.length > 0) {
+    const nonH1Meaningful = sections.filter(
+      (sec) => sec.level > 1 && !BOILERPLATE_HEADING_RE.test(sec.title),
+    );
+    const skipH1 = nonH1Meaningful.length >= 3;
+    const rawGroups = [];
     let i = 0;
-    while (i < usable.length && structuredGroups.length < 5) {
-      const sec = usable[i];
+    while (i < sections.length) {
+      const sec = sections[i];
       if (sec.level === 1 && skipH1) {
         i += 1;
         continue;
       }
       if (sec.level === 2) {
-        const children = [];
+        const directH3 = [];
+        const fallbackH4 = [];
         let j = i + 1;
-        while (j < usable.length && usable[j].level > 2) {
-          if (children.length < 2 && !BOILERPLATE_HEADING_RE.test(usable[j].title)) {
-            children.push(usable[j]);
+        while (j < sections.length && sections[j].level > 2) {
+          if (!BOILERPLATE_HEADING_RE.test(sections[j].title)) {
+            if (sections[j].level === 3) {
+              directH3.push(sections[j]);
+            } else if (sections[j].level === 4) {
+              fallbackH4.push(sections[j]);
+            }
           }
           j += 1;
         }
-        structuredGroups.push({ parent: sec, children });
+        // Prefer direct H3 siblings so nested H4 subheadings never displace genuine H3 children
+        const children = (directH3.length > 0 ? directH3 : fallbackH4).slice(0, 2);
+        if (children.length === 0 && sec.rawBody) {
+          const bulletCores = extractBulletSubsections(sec.rawBody, sec.level, sec.anchorUrl);
+          children.push(...bulletCores);
+        }
+        rawGroups.push({ parent: sec, children });
         i = j;
       } else {
-        structuredGroups.push({ parent: sec, children: [] });
+        const bulletCores = sec.rawBody ? extractBulletSubsections(sec.rawBody, sec.level, sec.anchorUrl) : [];
+        rawGroups.push({ parent: sec, children: bulletCores });
         i += 1;
       }
     }
+    const meaningfulGroups = rawGroups.filter((g) => !BOILERPLATE_HEADING_RE.test(g.parent.title));
+    const chosenGroups = meaningfulGroups.length >= 1 ? meaningfulGroups : rawGroups;
+    structuredGroups.push(...chosenGroups.slice(0, 5));
   } else {
     // Headingless plain prose document: emit one real layer per verbatim paragraph/excerpt (zero fake H2/H3 depths).
     const units = fallbackParagraphs.length > 0 ? fallbackParagraphs.slice(0, 5) : [meta.description];
@@ -703,31 +858,31 @@ export function compileRepoOrUrlScene({
     });
   }
 
+  const isGithubRestMeta = Boolean(meta && meta.source === "github-api");
+  const isAlexandriaMeta = Boolean(meta && !isGithubRestMeta);
   const hasExplicitCost =
     creditCost !== undefined && Number.isFinite(Number(creditCost)) && Number(creditCost) >= 0;
   const numericCost = hasExplicitCost ? Number(creditCost) : null;
-  const isKeyless = Boolean(keyless) && !(numericCost !== null && numericCost > 0 && !meta);
-  const alexandriaRepoCost = mode === "repo" && meta ? 5 : 0;
+  const isKeyless = Boolean(keyless) && !(numericCost !== null && numericCost > 0 && !isAlexandriaMeta);
+  const alexandriaRepoCost = mode === "repo" && isAlexandriaMeta ? 5 : 0;
   const resolvedCreditCost =
     numericCost !== null ? numericCost : (!isKeyless ? 1 : 0) + alexandriaRepoCost;
 
+  const metaBadgeSuffix =
+    mode === "repo" && meta ? (isGithubRestMeta ? " + GitHub API" : " + Alexandria GitHub") : "";
+  const metaVerifySuffix =
+    mode === "repo" && meta ? (isGithubRestMeta ? " + GitHub API" : " + Alexandria") : "";
   const badge = isKeyless
-    ? mode === "repo" && meta
-      ? "Live Firecrawl /v2/scrape + Alexandria GitHub"
-      : "Live Firecrawl /v2/scrape"
-    : mode === "repo" && meta
-      ? "Firecrawl /v2/scrape (API Key) + Alexandria GitHub"
-      : "Firecrawl /v2/scrape (API Key)";
+    ? `Live Firecrawl /v2/scrape${metaBadgeSuffix}`
+    : `Firecrawl /v2/scrape (API Key)${metaBadgeSuffix}`;
   const verificationBadge = isKeyless
-    ? mode === "repo" && meta
-      ? "Keyless /v2/scrape + Alexandria - Verified"
-      : "Keyless /v2/scrape - Verified"
-    : mode === "repo" && meta
-      ? "Firecrawl /v2/scrape (API Key) + Alexandria - Verified"
-      : "Firecrawl /v2/scrape (API Key) - Verified";
+    ? `Keyless /v2/scrape${metaVerifySuffix} - Verified`
+    : `Firecrawl /v2/scrape (API Key)${metaVerifySuffix} - Verified`;
   const sourceTool =
     mode === "repo" && meta
-      ? "firecrawl:/v2/scrape+alexandria:github-com"
+      ? isGithubRestMeta
+        ? "firecrawl:/v2/scrape+github:rest-api"
+        : "firecrawl:/v2/scrape+alexandria:github-com"
       : "firecrawl:/v2/scrape";
 
   const groups = [];
@@ -747,14 +902,20 @@ export function compileRepoOrUrlScene({
     return candidate;
   }
 
+  // Compute flush assembled Y positions (0.05 hairline seam at t = 0; stage solver separates cleanly at t = 1)
   const layerCount = structuredGroups.length;
-  const layerSpacing = 1.85;
-  const topY = ((layerCount - 1) * layerSpacing) / 2;
+  const tierHeights = structuredGroups.map((entry) => (entry.children.length > 0 ? 1.24 : 0.72));
+  const flushSeam = 0.05;
+  const totalStackHeight =
+    tierHeights.reduce((sum, h) => sum + h, 0) + flushSeam * Math.max(0, layerCount - 1);
+  let cursorTopY = totalStackHeight / 2;
 
   structuredGroups.forEach((entry, idx) => {
     const palette = PALETTE[idx % PALETTE.length];
     const groupId = uniqueId("grp", entry.parent.title);
-    const yPos = round3(topY - idx * layerSpacing);
+    const height = tierHeights[idx];
+    const yPos = round3(cursorTopY - height / 2);
+    cursorTopY -= height + flushSeam;
     const explodeY = round3(((layerCount - 1) / 2 - idx) * 1.45);
 
     groups.push({
@@ -767,9 +928,8 @@ export function compileRepoOrUrlScene({
     const hasChildren = entry.children.length > 0;
     const parentSolidId = uniqueId(hasChildren ? "shell" : "layer", entry.parent.title);
     const parentReceiptId = `rcpt-${parentSolidId}`;
-    const width = round3(clamp(5.2 - idx * 0.25, 3.6, 5.4));
-    const depth = round3(clamp(3.8 - idx * 0.18, 2.8, 4.0));
-    const height = hasChildren ? 1.35 : 0.72;
+    const width = round3(clamp(5.2 - idx * 0.2, 3.8, 5.4));
+    const depth = round3(clamp(3.8 - idx * 0.14, 2.9, 4.0));
 
     const parentMetrics = [];
     if (idx === 0 && meta) {
@@ -814,10 +974,9 @@ export function compileRepoOrUrlScene({
       evidenceTier: "verified",
       sourceTool,
       sourceUrl: entry.parent.anchorUrl,
-      sourcePath:
-        mode === "repo"
-          ? `${repoSlug} / README.md > ${entry.parent.title}`
-          : `${parsedUrl.hostname}${parsedUrl.pathname} > ${entry.parent.title}`,
+      sourcePath: isRepoReadmeUrl
+        ? `${repoSlug} / README.md > ${entry.parent.title}`
+        : `${parsedUrl.hostname}${parsedUrl.pathname} > ${entry.parent.title}`,
       verbatimQuote: entry.parent.snippet,
       metrics: parentMetrics.slice(0, 6),
       observedAt,
@@ -828,9 +987,9 @@ export function compileRepoOrUrlScene({
       const childReceiptId = `rcpt-${childSolidId}`;
       const childCount = entry.children.length;
       const xOffset =
-        childCount === 1 ? 0 : round3((cIdx - (childCount - 1) / 2) * (width * 0.44));
-      const localExplodeX = childCount === 1 ? 0.95 : round3(cIdx === 0 ? -1.25 : 1.25);
-      const localExplodeZ = cIdx % 2 === 0 ? 0.55 : -0.55;
+        childCount === 1 ? 0 : round3((cIdx - (childCount - 1) / 2) * (width * 0.42));
+      const localExplodeX = childCount === 1 ? 0 : round3(cIdx === 0 ? -0.95 : 0.95);
+      const localExplodeZ = 0.95;
 
       solids.push({
         id: childSolidId,
@@ -840,9 +999,9 @@ export function compileRepoOrUrlScene({
         role: "core",
         evidenceTier: "verified",
         position: [xOffset, yPos, 0],
-        size: cIdx % 2 === 0 ? [0.72, 0.88, 0.72] : [1.45, 0.84, 1.35],
+        size: cIdx % 2 === 0 ? [0.64, 0.78, 0.64] : [1.3, 0.76, 1.2],
         rotationDeg: [0, 0, 0],
-        localExplodeOffset: [localExplodeX, 0.25, localExplodeZ],
+        localExplodeOffset: [localExplodeX, 0, localExplodeZ],
         color: palette.cores[cIdx % palette.cores.length],
         opacity: 0.95,
         clippable: false,
@@ -851,7 +1010,10 @@ export function compileRepoOrUrlScene({
 
       const childMetrics = [
         { label: "Parent Layer", value: truncateText(entry.parent.title, 48) },
-        { label: "Section Depth", value: `H${child.level}` },
+        {
+          label: child.isBulletCore ? "Source Element" : "Section Depth",
+          value: child.isBulletCore ? "List Item" : `H${child.level}`,
+        },
       ];
       if (child.tokens.length > 0) {
         childMetrics.push({ label: "Referenced", value: truncateText(child.tokens.join(", "), 48) });
@@ -865,10 +1027,9 @@ export function compileRepoOrUrlScene({
         evidenceTier: "verified",
         sourceTool,
         sourceUrl: child.anchorUrl,
-        sourcePath:
-          mode === "repo"
-            ? `${repoSlug} / README.md > ${entry.parent.title} > ${child.title}`
-            : `${parsedUrl.hostname}${parsedUrl.pathname} > ${child.title}`,
+        sourcePath: isRepoReadmeUrl
+          ? `${repoSlug} / README.md > ${entry.parent.title} > ${child.title}`
+          : `${parsedUrl.hostname}${parsedUrl.pathname} > ${entry.parent.title} > ${child.title}`,
         verbatimQuote: child.snippet,
         metrics: childMetrics.slice(0, 6),
         observedAt,
@@ -1067,12 +1228,39 @@ export function compileFiscalSegmentsScene({
     }
   }
 
+  const nonRevenueGroupRe =
+    /\b(?:operating income|net income|gross profit|operating profit|net profit|operating expenses?|expenses?|cost of|ebit|ebitda|cash flow|capex|profitability)\b/i;
+  const nonRevenueMetricRe =
+    /\b(?:operating income|net income|gross profit|operating profit|net profit|operating expenses?|expenses?|cost of revenue|cost of sales|ebit|ebitda|cash flow|capex|research and development|selling,?\s+general)\b/i;
+  const pureMarginRe = /\b(?:gross|operating|net|ebitda|profit)\s+margin\b|\bmargin\s*(?:\(%?\)|%|$)/i;
+
+  function isNonRevenueLabel(label) {
+    const clean = String(label || "").trim();
+    if (!clean) return false;
+    if (nonRevenueMetricRe.test(clean)) return true;
+    // Allow legitimate revenue lines containing "margin" (e.g. "Margin Lending Revenue"), while rejecting margin metrics
+    if (pureMarginRe.test(clean) && !/\brevenue\b/i.test(clean)) return true;
+    return false;
+  }
+
+  function isNonRevenueGroupTitle(title) {
+    const clean = String(title || "").trim();
+    if (!clean) return false;
+    if (nonRevenueGroupRe.test(clean)) return true;
+    if (/\bmargin\b/i.test(clean) && !/\brevenue\b/i.test(clean)) return true;
+    return false;
+  }
+
   function isCurrencyRevenueMetric(metricId, inlineMetric = null) {
     if (inlineMetric) {
       if (inlineMetric.isCurrency === false) {
         return false;
       }
       if (inlineMetric.metricFormat && NON_CURRENCY_FORMAT_RE.test(String(inlineMetric.metricFormat))) {
+        return false;
+      }
+      const inlineLabel = String(inlineMetric.metricName || inlineMetric.metricLabel || "");
+      if (inlineLabel && isNonRevenueLabel(inlineLabel)) {
         return false;
       }
     }
@@ -1086,6 +1274,9 @@ export function compileFiscalSegmentsScene({
     if (meta.metricFormat && NON_CURRENCY_FORMAT_RE.test(String(meta.metricFormat))) {
       return false;
     }
+    if (meta.metricName && isNonRevenueLabel(meta.metricName)) {
+      return false;
+    }
     return true;
   }
 
@@ -1094,19 +1285,28 @@ export function compileFiscalSegmentsScene({
     Array.isArray(g?.metrics) &&
     g.metrics.some((m) => isCurrencyRevenueMetric(m.metricId, m) && Number(values[m.metricId]) > 0);
 
-  const revenueIncomeExcludeRe = /\b(?:operating income|net income|margin|profit|ebit|ebitda)\b/i;
-
   let chosenGroup = segmentGroups.find(
     (g) => /^revenue$/i.test(String(g?.title || "").trim()) && hasPositiveCurrency(g),
   );
   if (!chosenGroup) {
     chosenGroup = segmentGroups.find((g) => {
       const title = String(g?.title || "").trim();
-      return /\brevenue\b/i.test(title) && !revenueIncomeExcludeRe.test(title) && hasPositiveCurrency(g);
+      return /\brevenue\b/i.test(title) && !isNonRevenueGroupTitle(title) && hasPositiveCurrency(g);
     });
   }
   if (!chosenGroup) {
-    chosenGroup = segmentGroups.find((g) => hasPositiveCurrency(g));
+    chosenGroup = segmentGroups.find((g) => {
+      const title = String(g?.title || "").trim();
+      return !isNonRevenueGroupTitle(title) && hasPositiveCurrency(g);
+    });
+  }
+
+  if (segmentGroups.length > 0 && !chosenGroup) {
+    const err = new Error(
+      "Fiscal.ai segments payload contains no positive currency revenue segment group (operating income/margin groups cannot be labeled as revenue).",
+    );
+    err.status = 422;
+    throw err;
   }
 
   const groupMetrics = Array.isArray(chosenGroup?.metrics)
@@ -1121,6 +1321,36 @@ export function compileFiscalSegmentsScene({
           isCurrency: m.isCurrency,
           metricFormat: m.metricFormat,
         }));
+
+  // Reject duplicate positive metricIds in the selected group so revenue is never double-counted.
+  const seenPositiveMetricIds = new Set();
+  for (const metric of groupMetrics) {
+    const val = Number(values[metric.metricId]);
+    if (!Number.isFinite(val) || val <= 0) continue;
+    if (seenPositiveMetricIds.has(metric.metricId)) {
+      const err = new Error(
+        `Duplicate financial metricId "${metric.metricId}" in segment group; refusing to double-count revenue.`,
+      );
+      err.status = 422;
+      throw err;
+    }
+    seenPositiveMetricIds.add(metric.metricId);
+    if (metric.isRollup && Array.isArray(metric.rollupMetrics)) {
+      const seenChildIds = new Set();
+      for (const child of metric.rollupMetrics) {
+        const cVal = Number(values[child.metricId]);
+        if (!Number.isFinite(cVal) || cVal <= 0) continue;
+        if (seenChildIds.has(child.metricId)) {
+          const err = new Error(
+            `Duplicate rollup child metricId "${child.metricId}" under "${metric.metricId}"; refusing to double-count revenue.`,
+          );
+          err.status = 422;
+          throw err;
+        }
+        seenChildIds.add(child.metricId);
+      }
+    }
+  }
 
   // Map child metric IDs ONLY when the parent rollup itself has a positive currency value.
   const childIdSet = new Set();
@@ -1191,6 +1421,18 @@ export function compileFiscalSegmentsScene({
   const groups = [];
   const solids = [];
   const receipts = {};
+  const usedFiscalIds = new Set();
+  function uniqueFiscalId(prefix, rawLabel, fallback) {
+    const base = `${prefix}-${slugify(rawLabel, fallback)}`;
+    let candidate = base;
+    let suffix = 2;
+    while (usedFiscalIds.has(candidate)) {
+      candidate = `${base}-${suffix}`;
+      suffix += 1;
+    }
+    usedFiscalIds.add(candidate);
+    return candidate;
+  }
   const segmentColors = ["#10b981", "#38bdf8", "#818cf8", "#a78bfa", "#f59e0b", "#f97316", "#2dd4bf", "#fb7185"];
   const coreColors = ["#34d399", "#22d3ee", "#60a5fa", "#a78bfa", "#f59e0b", "#fb7185"];
 
@@ -1200,7 +1442,7 @@ export function compileFiscalSegmentsScene({
     return round3(clamp(0.45 + Math.pow(share, 0.55) * 3.1, minHeight, 3.8));
   });
 
-  const gap = 0.42;
+  const gap = 0.05;
   const totalHeight = heights.reduce((a, b) => a + b, 0) + gap * (heights.length - 1);
   let cursorY = -totalHeight / 2;
 
@@ -1218,7 +1460,7 @@ export function compileFiscalSegmentsScene({
     const width = round3(clamp(2.4 + Math.pow(share, 0.42) * 3.4, 2.4, 5.8));
     const depth = round3(clamp(2.1 + Math.pow(share, 0.42) * 2.3, 2.1, 4.4));
     const cleanName = seg.name.replace(/\s+Revenue$/i, "");
-    const groupId = `grp-${slugify(cleanName, `seg-${idx + 1}`)}`;
+    const groupId = uniqueFiscalId("grp", cleanName, `seg-${idx + 1}`);
     const explodeY = round3((idx - (topSegments.length - 1) / 2) * 1.45);
     const formattedVal = formatCurrency(seg.value, currencyCode);
 
@@ -1229,8 +1471,8 @@ export function compileFiscalSegmentsScene({
       order: idx + 1,
     });
 
-    const solidId = `${seg.isRollup ? "shell" : "seg"}-${slugify(cleanName, `s${idx + 1}`)}`;
-    const receiptId = `rcpt-${slugify(seg.metricId, solidId)}`;
+    const solidId = uniqueFiscalId(seg.isRollup ? "shell" : "seg", cleanName, `s${idx + 1}`);
+    const receiptId = uniqueFiscalId("rcpt", seg.metricId, solidId);
     const baseColor = segmentColors[idx % segmentColors.length];
 
     solids.push({
@@ -1307,8 +1549,8 @@ export function compileFiscalSegmentsScene({
         const childShareParent = child.value / seg.value;
         const childYoy = prior && child.priorValue ? (child.value - child.priorValue) / child.priorValue : null;
         const cleanChild = child.name.replace(/\s+Revenue$/i, "");
-        const childSolidId = `core-${slugify(cleanChild, `c${idx + 1}-${cIdx + 1}`)}`;
-        const childReceiptId = `rcpt-${slugify(child.metricId, childSolidId)}`;
+        const childSolidId = uniqueFiscalId("core", cleanChild, `c${idx + 1}-${cIdx + 1}`);
+        const childReceiptId = uniqueFiscalId("rcpt", child.metricId, childSolidId);
         const formattedChildVal = formatCurrency(child.value, currencyCode);
 
         const xPos = round3(-usableWidth / 2 + slotWidth * (cIdx + 0.5));
@@ -1322,9 +1564,9 @@ export function compileFiscalSegmentsScene({
 
         const localX =
           childCount === 1
-            ? 1.1
-            : round3(((cIdx / (childCount - 1)) * 2 - 1) * 1.45);
-        const localZ = cIdx % 2 === 0 ? 0.65 : -0.65;
+            ? 0
+            : round3(((cIdx / (childCount - 1)) * 2 - 1) * 1.1);
+        const localZ = 0.95;
 
         solids.push({
           id: childSolidId,
@@ -1501,7 +1743,11 @@ function deriveOrganelleLabel(key, citedEntries) {
 export function compileProteinScene({
   protein = "",
   uniprotMarkdown = "",
+  rawEntries = null,
+  releaseTag: explicitReleaseTag = "",
+  sourceTool = "firecrawl:research_lookup_protein",
   observedAt = new Date().toISOString(),
+  creditCost = 1,
 }) {
   const md = String(uniprotMarkdown || "").trim();
   if (!md || UNIPROT_SENTINEL_RE.test(md)) {
@@ -1539,45 +1785,67 @@ export function compileProteinScene({
       : `https://www.uniprot.org/uniprotkb?query=${encodeURIComponent(symbol)}`;
 
   const releaseMatch = md.match(/release\s+([0-9]{4}_[0-9]{2})/i);
-  const releaseTag = releaseMatch ? releaseMatch[1] : "UniProtKB";
+  const releaseTag = String(explicitReleaseTag || releaseMatch?.[1] || "").trim();
+  const releaseLabel = releaseTag ? `UniProtKB/Swiss-Prot ${releaseTag}` : "UniProtKB/Swiss-Prot";
+  const useVerbatimRaw = Array.isArray(rawEntries) && rawEntries.length > 0;
 
-  let activeSection = "header";
-  const entries = [];
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
-    if (!trimmed) continue;
-    if (/^Subcellular location/i.test(trimmed)) {
-      activeSection = "subcellular";
-      continue;
-    }
-    if (/^GO cellular component/i.test(trimmed)) {
-      activeSection = "go";
-      continue;
-    }
-    if (/^Function/i.test(trimmed)) {
-      activeSection = "function";
-      continue;
-    }
-    if (/^Source:/i.test(trimmed)) {
-      activeSection = "source";
-      continue;
-    }
-    if (trimmed.startsWith("- ")) {
-      const content = stripEmDash(trimmed.slice(2).trim());
-      if (!content || UNIPROT_SENTINEL_RE.test(content)) {
+  let localizationEntries = [];
+  if (useVerbatimRaw) {
+    localizationEntries = rawEntries.filter((e) => e.section === "subcellular" || e.section === "go");
+  } else {
+    let activeSection = "header";
+    const entries = [];
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      if (/^Subcellular location/i.test(trimmed)) {
+        activeSection = "subcellular";
         continue;
       }
-      entries.push({
-        section: activeSection,
-        text: content,
-        evidenceTier: classifyEvidenceFromLine(content),
-        pmids: extractRegexAll(content, /pmid:\d+/gi),
-        goTerms: extractRegexAll(content, /GO:\d{7}/g),
-      });
+      if (/^GO cellular component/i.test(trimmed)) {
+        activeSection = "go";
+        continue;
+      }
+      if (/^Function/i.test(trimmed)) {
+        activeSection = "function";
+        continue;
+      }
+      if (/^Source:/i.test(trimmed)) {
+        activeSection = "source";
+        continue;
+      }
+      if (trimmed.startsWith("- ")) {
+        const content = stripEmDash(trimmed.slice(2).trim());
+        if (!content || UNIPROT_SENTINEL_RE.test(content)) {
+          continue;
+        }
+        entries.push({
+          section: activeSection,
+          text: content,
+          evidenceTier: classifyEvidenceFromLine(content),
+          pmids: extractRegexAll(content, /pmid:\d+/gi),
+          goTerms: extractRegexAll(content, /GO:\d{7}/g),
+        });
+      }
     }
+    localizationEntries = entries.filter((e) => e.section === "subcellular" || e.section === "go");
   }
 
-  const localizationEntries = entries.filter((e) => e.section === "subcellular" || e.section === "go");
+  function selectProteinQuote(items) {
+    if (useVerbatimRaw) {
+      // Pick the single richest verbatim JSON string without synthesizing punctuation or " | " joins
+      const candidates = items
+        .map((m) => String(m.rawQuote || "").trim())
+        .filter((q) => q.length > 0 && q.length <= 570);
+      if (candidates.length > 0) {
+        candidates.sort((a, b) => b.length - a.length);
+        return candidates[0];
+      }
+      const firstRaw = String(items[0]?.rawQuote || items[0]?.text || "").trim();
+      return firstRaw.length <= 570 ? firstRaw : firstRaw.slice(0, 570);
+    }
+    return truncateText(items.map((m) => m.text).join(" | "), 570);
+  }
   if (localizationEntries.length === 0) {
     const err = new Error(
       "UniProt entry contains no subcellular location or GO cellular component statements; refusing to fabricate a cell cutaway.",
@@ -1596,7 +1864,7 @@ export function compileProteinScene({
       kind: "ball",
       role: "shell",
       position: [0, 0, 0],
-      size: [4.5, 3.7, 4.5],
+      size: [4.1, 3.75, 4.1],
       rotationDeg: [0, 0, 0],
       localExplodeOffset: [0, 0, 0],
       color: "#38bdf8",
@@ -1610,11 +1878,11 @@ export function compileProteinScene({
       id: "shell-nuclear-envelope",
       groupId: "grp-nucleus",
       groupLabel: "Nucleus & Interior",
-      explodeOffset: [0, 1.35, 0],
+      explodeOffset: [0, 1.1, 0],
       kind: "ball",
       role: "shell",
-      position: [0, 0.25, 0],
-      size: [2.25, 2.05, 2.25],
+      position: [0, 0.4, 0],
+      size: [1.78, 1.68, 1.78],
       rotationDeg: [0, 0, 0],
       localExplodeOffset: [0, 0, 0],
       color: "#818cf8",
@@ -1628,13 +1896,13 @@ export function compileProteinScene({
       id: "core-chromatin-nucleoplasm",
       groupId: "grp-nucleus",
       groupLabel: "Nucleus & Interior",
-      explodeOffset: [0, 1.35, 0],
+      explodeOffset: [0, 1.1, 0],
       kind: "ball",
       role: "core",
-      position: [-0.35, 0.25, 0.15],
-      size: [0.95, 0.85, 0.95],
+      position: [-0.52, 0.34, 0],
+      size: [0.66, 0.62, 0.66],
       rotationDeg: [0, 0, 0],
-      localExplodeOffset: [-1.15, 0.45, 0.75],
+      localExplodeOffset: [-0.75, 0.35, 0.95],
       color: "#a855f7",
       opacity: 0.94,
       clippable: false,
@@ -1646,13 +1914,13 @@ export function compileProteinScene({
       id: "core-pml-body",
       groupId: "grp-nucleus",
       groupLabel: "Nucleus & Interior",
-      explodeOffset: [0, 1.35, 0],
+      explodeOffset: [0, 1.1, 0],
       kind: "ball",
       role: "core",
-      position: [0.82, 0.62, 0.45],
-      size: [0.48, 0.48, 0.48],
+      position: [0.62, 0.62, 0.12],
+      size: [0.36, 0.36, 0.36],
       rotationDeg: [0, 0, 0],
-      localExplodeOffset: [1.35, 0.75, 0.85],
+      localExplodeOffset: [0.75, 0.55, 0.95],
       color: "#f472b6",
       opacity: 0.95,
       clippable: false,
@@ -1662,15 +1930,15 @@ export function compileProteinScene({
     {
       key: "mitochondrion",
       id: "core-mitochondrion",
-      groupId: "grp-organelles",
-      groupLabel: "Cytoplasmic Organelles",
-      explodeOffset: [0, -1.25, 0],
+      groupId: "grp-mitochondrion",
+      groupLabel: "Mitochondrion Matrix",
+      explodeOffset: [1.65, -0.85, 0.75],
       kind: "cyl",
       role: "core",
-      position: [2.45, -0.75, 1.0],
-      size: [0.54, 1.55, 0.54],
-      rotationDeg: [18, 25, 62],
-      localExplodeOffset: [1.75, -0.75, 0.95],
+      position: [2.65, -0.62, 0.28],
+      size: [0.4, 1.12, 0.4],
+      rotationDeg: [16, 14, 48],
+      localExplodeOffset: [0.55, -0.25, 0.5],
       color: "#f97316",
       opacity: 0.94,
       clippable: false,
@@ -1680,15 +1948,15 @@ export function compileProteinScene({
     {
       key: "er",
       id: "layer-endoplasmic-reticulum",
-      groupId: "grp-organelles",
-      groupLabel: "Cytoplasmic Organelles",
-      explodeOffset: [0, -1.25, 0],
+      groupId: "grp-er",
+      groupLabel: "Endoplasmic Reticulum",
+      explodeOffset: [-1.45, -0.95, 0.65],
       kind: "ring",
       role: "layer",
-      position: [0, -0.25, 0],
-      size: [2.9, 0.25, 2.9],
-      rotationDeg: [74, 15, 0],
-      localExplodeOffset: [0, -1.05, 1.1],
+      position: [-2.58, -0.78, 0.25],
+      size: [0.54, 0.11, 0.11],
+      rotationDeg: [68, 16, -12],
+      localExplodeOffset: [-0.45, -0.25, 0.55],
       color: "#2dd4bf",
       opacity: 0.88,
       clippable: false,
@@ -1698,15 +1966,15 @@ export function compileProteinScene({
     {
       key: "centrosome",
       id: "core-centrosome",
-      groupId: "grp-organelles",
-      groupLabel: "Cytoplasmic Organelles",
-      explodeOffset: [0, -1.25, 0],
+      groupId: "grp-centrosome",
+      groupLabel: "Centrosome (MTOC)",
+      explodeOffset: [-1.55, 1.25, 0.55],
       kind: "cyl",
       role: "core",
-      position: [-2.4, 0.95, -0.75],
-      size: [0.34, 0.95, 0.34],
-      rotationDeg: [0, 0, 32],
-      localExplodeOffset: [-1.75, 0.95, -0.75],
+      position: [-2.4, 1.18, 0.25],
+      size: [0.3, 0.84, 0.3],
+      rotationDeg: [14, 0, -24],
+      localExplodeOffset: [-0.45, 0.3, 0.45],
       color: "#10b981",
       opacity: 0.95,
       clippable: false,
@@ -1748,7 +2016,7 @@ export function compileProteinScene({
     const derivedLabel = deriveOrganelleLabel(spec.key, citedEntries);
     const pmids = [...new Set(citedEntries.flatMap((m) => m.pmids))].slice(0, 4);
     const goTerms = [...new Set(citedEntries.flatMap((m) => m.goTerms))].slice(0, 3);
-    const quote = truncateText(citedEntries.map((m) => m.text).join(" | "), 570);
+    const quote = selectProteinQuote(citedEntries);
     const receiptId = `rcpt-${spec.id}`;
 
     ensureGroup(spec.groupId, spec.groupLabel, spec.explodeOffset);
@@ -1786,10 +2054,10 @@ export function compileProteinScene({
       title: truncateText(`${symbol} - ${derivedLabel}`, 100),
       badge:
         evidenceTier === "experimental"
-          ? `UniProtKB/Swiss-Prot ${releaseTag}`
+          ? releaseLabel
           : "UniProtKB - Unverified / Electronic",
       evidenceTier,
-      sourceTool: "firecrawl:research_lookup_protein",
+      sourceTool,
       sourceUrl,
       sourcePath: `${accession || symbol} (${entryName || symbol}) / ${derivedLabel}`,
       verbatimQuote: quote,
@@ -1798,12 +2066,14 @@ export function compileProteinScene({
     };
   }
 
-  // Dedicated unverified ring for remaining untagged subcellular statements (isoforms vs general untagged notes).
+  // Dedicated unverified ring for remaining untagged subcellular statements (strictly separate isoform vs general notes).
   const untagged = localizationEntries.filter(
     (e) => e.section === "subcellular" && e.evidenceTier === "unverified" && !matchedEntries.has(e),
   );
   if (untagged.length > 0) {
-    const hasIsoformNotes = untagged.some((e) => /\[molecule:\s*Isoform/i.test(e.text));
+    const isoformUntagged = untagged.filter((e) => /\[molecule:\s*Isoform/i.test(e.text));
+    const hasIsoformNotes = isoformUntagged.length > 0;
+    const citedUntagged = hasIsoformNotes ? isoformUntagged : untagged;
     const groupId = hasIsoformNotes ? "grp-unverified-isoforms" : "grp-unverified-notes";
     const groupLabel = hasIsoformNotes ? "Untagged Isoform Notes" : "Untagged Subcellular Notes";
     const solidLabel = hasIsoformNotes
@@ -1813,7 +2083,7 @@ export function compileProteinScene({
     const receiptId = `rcpt-${solidId}`;
 
     ensureGroup(groupId, groupLabel, [0, -2.35, 0]);
-    const quote = truncateText(untagged.slice(0, 4).map((e) => e.text).join(" | "), 570);
+    const quote = selectProteinQuote(citedUntagged.slice(0, 4));
 
     solids.push({
       id: solidId,
@@ -1822,10 +2092,10 @@ export function compileProteinScene({
       label: solidLabel,
       role: "connector",
       evidenceTier: "unverified",
-      position: [0, -1.65, 0],
-      size: [3.35, 0.16, 3.35],
-      rotationDeg: [88, 0, 0],
-      localExplodeOffset: [0, -1.15, 0.8],
+      position: [0, -2.35, 0.15],
+      size: [1.8, 0.11, 0.11],
+      rotationDeg: [86, 0, 0],
+      localExplodeOffset: [0, -0.75, 0.7],
       color: "#f59e0b",
       opacity: 0.86,
       clippable: false,
@@ -1837,13 +2107,13 @@ export function compileProteinScene({
       title: `${symbol} - ${groupLabel}`,
       badge: "UniProtKB - No Evidence Tag",
       evidenceTier: "unverified",
-      sourceTool: "firecrawl:research_lookup_protein",
+      sourceTool,
       sourceUrl,
       sourcePath: `${accession || symbol} / Subcellular location (No evidence tag)`,
       verbatimQuote: quote,
       metrics: [
         { label: "Evidence", value: "No evidence tag" },
-        { label: "Untagged Lines", value: String(untagged.length) },
+        { label: "Untagged Lines", value: String(citedUntagged.length) },
         { label: "UniProt", value: accession || symbol },
       ],
       observedAt,
@@ -1881,13 +2151,13 @@ export function compileProteinScene({
       title: `${symbol} - ${cleanCompartment}`,
       badge:
         primaryLoc.evidenceTier === "experimental"
-          ? `UniProtKB/Swiss-Prot ${releaseTag}`
+          ? releaseLabel
           : "UniProtKB - Unverified / Electronic",
       evidenceTier: primaryLoc.evidenceTier,
-      sourceTool: "firecrawl:research_lookup_protein",
+      sourceTool,
       sourceUrl,
       sourcePath: `${accession || symbol} / ${cleanCompartment}`,
-      verbatimQuote: truncateText(primaryLoc.text, 570),
+      verbatimQuote: selectProteinQuote([primaryLoc]),
       metrics: [
         { label: "UniProt", value: accession || symbol },
         { label: "Evidence", value: primaryLoc.evidenceTier === "experimental" ? "Experimental" : "Unverified / Electronic" },
@@ -1896,18 +2166,21 @@ export function compileProteinScene({
     };
   }
 
+  const resolvedProteinCredits =
+    Number.isFinite(Number(creditCost)) && Number(creditCost) >= 0 ? Number(creditCost) : 1;
+
   const candidate = {
     schemaVersion: "1.0",
     id: slugify(`${symbol}-${accession || "cell"}`, "protein-cutaway"),
     mode: "protein",
     title: truncateText(`${symbol} (${accession || "UniProt"}) Subcellular Cutaway`, 100),
     subtitle: truncateText(
-      `${summaryLine} (${organism}, UniProtKB/Swiss-Prot ${releaseTag}, CC BY 4.0).`,
+      `${summaryLine} (${organism}, ${releaseLabel}, CC BY 4.0).`,
       200,
     ),
     target: symbol,
-    verificationBadge: `UniProtKB/Swiss-Prot ${releaseTag} - Experimental vs Untagged`,
-    creditCost: 1,
+    verificationBadge: `${releaseLabel} - Experimental vs Untagged`,
+    creditCost: resolvedProteinCredits,
     explodeAxis: [0, 1, 0],
     cutawayPlane: { normal: [0, 0, -1], constant: 0.1 },
     camera: { distance: 13.8, azimuthDeg: 34, elevationDeg: 22 },
@@ -1921,4 +2194,302 @@ export function compileProteinScene({
     throw new Error(`Compiled protein scene failed schema validation: ${validated.errors.join("; ")}`);
   }
   return validated.scene;
+}
+
+const EXPERIMENTAL_ECO_RE = /^ECO:(?:0000269|0000314|0000315|0000316|0000353|0007005|0007001)$/;
+
+function formatUniProtEvidenceSuffix(evidences) {
+  const list = Array.isArray(evidences) ? evidences : [];
+  if (list.length === 0) return "No evidence tag";
+  const pmids = [];
+  let isExperimental = false;
+  for (const ev of list) {
+    const code = String(ev?.evidenceCode || "");
+    if (EXPERIMENTAL_ECO_RE.test(code)) isExperimental = true;
+    if (ev?.source === "PubMed" && ev?.id) {
+      const tag = `pmid:${ev.id}`;
+      if (!pmids.includes(tag)) pmids.push(tag);
+    }
+  }
+  if (isExperimental) {
+    return pmids.length > 0 ? `Experimental [${pmids.slice(0, 4).join(", ")}]` : "Experimental";
+  }
+  return pmids.length > 0 ? `Electronic [${pmids.slice(0, 3).join(", ")}]` : "Electronic";
+}
+
+function parseUniProtEvidenceInfo(evidences) {
+  const list = Array.isArray(evidences) ? evidences : [];
+  const pmids = [];
+  let isExperimental = false;
+  for (const ev of list) {
+    const code = String(ev?.evidenceCode || "");
+    if (EXPERIMENTAL_ECO_RE.test(code)) isExperimental = true;
+    if (ev?.source === "PubMed" && ev?.id) {
+      const tag = `pmid:${ev.id}`;
+      if (!pmids.includes(tag)) pmids.push(tag);
+    }
+  }
+  return {
+    evidenceTier: isExperimental ? "experimental" : "unverified",
+    pmids: pmids.slice(0, 4),
+  };
+}
+
+function uniprotEntryToPayload(entry, releaseHeader = "") {
+  const accession = String(entry?.primaryAccession || "").trim();
+  const entryName = String(entry?.uniProtkbId || "").trim();
+  const gene = String(entry?.genes?.[0]?.geneName?.value || entryName || accession).trim();
+  const organism = String(entry?.organism?.scientificName || "Homo sapiens").trim();
+  const fullName = String(entry?.proteinDescription?.recommendedName?.fullName?.value || "").trim();
+  const releaseTag = /^[0-9]{4}_[0-9]{2}$/.test(String(releaseHeader || "").trim())
+    ? String(releaseHeader).trim()
+    : "";
+
+  const out = [`# ${gene} (${accession}${entryName ? `, ${entryName}` : ""}), ${organism}`];
+  if (fullName) out.push(fullName);
+
+  const subLines = [];
+  const rawEntries = [];
+  for (const comment of Array.isArray(entry?.comments) ? entry.comments : []) {
+    if (comment?.commentType !== "SUBCELLULAR LOCATION") continue;
+    const molPrefix = comment.molecule ? `[molecule: ${comment.molecule}] ` : "";
+    for (const loc of Array.isArray(comment.subcellularLocations) ? comment.subcellularLocations : []) {
+      const val = String(loc?.location?.value || "").trim();
+      if (!val) continue;
+      const ev = parseUniProtEvidenceInfo(loc?.location?.evidences);
+      const suffix = formatUniProtEvidenceSuffix(loc?.location?.evidences);
+      subLines.push(`- ${molPrefix}${val}. ${suffix}`);
+      rawEntries.push({
+        section: "subcellular",
+        text: `${molPrefix}${val}`,
+        rawQuote: val,
+        evidenceTier: ev.evidenceTier,
+        pmids: ev.pmids,
+        goTerms: [],
+      });
+    }
+    for (const noteText of Array.isArray(comment.note?.texts) ? comment.note.texts : []) {
+      const val = String(noteText?.value || "").trim();
+      if (!val) continue;
+      const ev = parseUniProtEvidenceInfo(noteText?.evidences);
+      const suffix = formatUniProtEvidenceSuffix(noteText?.evidences);
+      subLines.push(`- ${molPrefix}Note: ${val}. ${suffix}`);
+      rawEntries.push({
+        section: "subcellular",
+        text: `${molPrefix}Note: ${val}`,
+        rawQuote: val,
+        evidenceTier: ev.evidenceTier,
+        pmids: ev.pmids,
+        goTerms: [],
+      });
+    }
+  }
+
+  const goLines = [];
+  for (const xref of Array.isArray(entry?.uniProtKBCrossReferences) ? entry.uniProtKBCrossReferences : []) {
+    if (xref?.database !== "GO" || !xref?.id) continue;
+    const props = Array.isArray(xref.properties) ? xref.properties : [];
+    const termProp = String(props.find((p) => p?.key === "GoTerm")?.value || "");
+    if (!termProp.startsWith("C:")) continue;
+    const termName = termProp.slice(2).trim();
+    const evProp = String(props.find((p) => p?.key === "GoEvidenceType")?.value || "").trim();
+    const pmids = (Array.isArray(xref.evidences) ? xref.evidences : [])
+      .filter((e) => e?.source === "PubMed" && e?.id)
+      .map((e) => `pmid:${e.id}`);
+    const pmidSuffix = pmids.length > 0 ? ` [${pmids.slice(0, 3).join(", ")}]` : "";
+    goLines.push(`- ${termName} (${xref.id}), ${evProp || "UniProt"}${pmidSuffix}`);
+    const isExpGo = EXPERIMENTAL_GO_CODE_RE.test(evProp) && !NON_EXPERIMENTAL_GO_CODE_RE.test(evProp);
+    rawEntries.push({
+      section: "go",
+      text: `${termName} (${xref.id})`,
+      rawQuote: termProp,
+      evidenceTier: isExpGo ? "experimental" : "unverified",
+      pmids: pmids.slice(0, 3),
+      goTerms: [xref.id],
+    });
+  }
+
+  if (subLines.length > 0) {
+    out.push("", "Subcellular location", ...subLines.slice(0, 24));
+  }
+  if (goLines.length > 0) {
+    out.push("", "GO cellular component", ...goLines.slice(0, 24));
+  }
+  out.push(
+    "",
+    releaseTag
+      ? `Source: https://www.uniprot.org/uniprotkb/${accession}/entry. Protein data from UniProtKB/Swiss-Prot release ${releaseTag}.`
+      : `Source: https://www.uniprot.org/uniprotkb/${accession}/entry. Protein data from UniProtKB/Swiss-Prot.`,
+  );
+  return {
+    uniprotMarkdown: out.join("\n"),
+    rawEntries,
+    releaseTag,
+  };
+}
+
+/**
+ * Fetches live reviewed human Swiss-Prot protein annotations directly from the public UniProtKB REST API (CC BY 4.0, 0 API keys).
+ *
+ * @param {string} rawTarget
+ * @param {{ fetchImpl?: typeof fetch, timeoutMs?: number }} [options]
+ */
+export async function fetchUniProtMarkdown(
+  rawTarget,
+  { fetchImpl = globalThis.fetch, timeoutMs = 12000 } = {},
+) {
+  const clean = String(rawTarget || "")
+    .trim()
+    .replace(/^protein:/i, "")
+    .trim();
+  if (!clean || !/^[A-Za-z0-9_-]{2,24}$/.test(clean)) {
+    const err = new Error(`Invalid protein symbol or UniProt accession "${rawTarget}".`);
+    err.status = 400;
+    throw err;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const upper = clean.toUpperCase();
+    const isAccession = UNIPROT_ACCESSION_RE.test(upper);
+    const searchEndpoint = `https://rest.uniprot.org/uniprotkb/search?query=(gene_exact:${encodeURIComponent(upper)}+OR+id:${encodeURIComponent(upper)})+AND+(reviewed:true)+AND+(organism_id:9606)&format=json&size=10`;
+    const directEndpoint = `https://rest.uniprot.org/uniprotkb/${encodeURIComponent(upper)}.json`;
+
+    const fetchJson = (url) =>
+      fetchImpl(url, {
+        method: "GET",
+        headers: { Accept: "application/json", "User-Agent": "OpenCutaway/0.2" },
+        signal: controller.signal,
+      });
+
+    let res = await fetchJson(isAccession ? directEndpoint : searchEndpoint);
+    let usedSearch = !isAccession;
+
+    // Accession-shaped human gene symbols (e.g. P2RY12) 404/400 on direct accession lookup -> fall back to reviewed human gene search
+    if (isAccession && (res.status === 404 || res.status === 400)) {
+      res = await fetchJson(searchEndpoint);
+      usedSearch = true;
+    }
+
+    if (res.status === 404) {
+      const err = new Error(`No reviewed human UniProtKB/Swiss-Prot entry found for "${clean}".`);
+      err.status = 422;
+      throw err;
+    }
+    if (!res.ok) {
+      const err = new Error(`UniProtKB REST API returned HTTP ${res.status} for "${clean}".`);
+      err.status = res.status >= 400 && res.status < 500 ? 422 : 502;
+      throw err;
+    }
+
+    const releaseHeader = res.headers?.get?.("x-uniprot-release")?.trim() || "";
+    const payload = await res.json();
+    let entry = null;
+    if (!usedSearch) {
+      entry = payload?.primaryAccession ? payload : null;
+    } else {
+      const humanList = (Array.isArray(payload?.results) ? payload.results : []).filter(
+        (r) => r?.organism?.taxonId === 9606,
+      );
+      // Rank exact primary gene name or UniProt entry ID strictly ahead of synonym hits (e.g. MST1 vs STK4)
+      entry =
+        humanList.find((r) => String(r?.genes?.[0]?.geneName?.value || "").toUpperCase() === upper) ||
+        humanList.find((r) => String(r?.uniProtkbId || "").toUpperCase() === upper) ||
+        humanList.find((r) =>
+          (Array.isArray(r?.genes) ? r.genes : []).some(
+            (g) => String(g?.geneName?.value || "").toUpperCase() === upper,
+          ),
+        ) ||
+        humanList[0] ||
+        null;
+    }
+    if (!entry || !entry.primaryAccession) {
+      const err = new Error(`No reviewed human (Homo sapiens) UniProtKB/Swiss-Prot entry matches "${clean}".`);
+      err.status = 422;
+      throw err;
+    }
+    const entryType = String(entry.entryType || "");
+    if (!/reviewed\s*\(Swiss-Prot\)/i.test(entryType) || /unreviewed|TrEMBL/i.test(entryType)) {
+      const err = new Error(
+        `UniProtKB record "${entry.primaryAccession}" is unreviewed (${entryType || "unknown entryType"}); OpenCutaway requires reviewed Swiss-Prot entries.`,
+      );
+      err.status = 422;
+      throw err;
+    }
+    if (entry.organism?.taxonId !== 9606) {
+      const orgName = entry.organism?.scientificName || `taxon ${entry.organism?.taxonId ?? "unknown"}`;
+      const err = new Error(
+        `UniProtKB record "${entry.primaryAccession}" belongs to ${orgName}; OpenCutaway live protein mode requires reviewed human (Homo sapiens) Swiss-Prot entries.`,
+      );
+      err.status = 422;
+      throw err;
+    }
+    const formatted = uniprotEntryToPayload(entry, releaseHeader);
+    return {
+      protein: clean,
+      accession: entry.primaryAccession,
+      uniprotMarkdown: formatted.uniprotMarkdown,
+      rawEntries: formatted.rawEntries,
+      releaseTag: formatted.releaseTag,
+      observedAt: new Date().toISOString(),
+    };
+  } catch (err) {
+    if (err?.name === "AbortError") {
+      const timeoutErr = new Error(`UniProtKB lookup timed out after ${timeoutMs}ms.`);
+      timeoutErr.status = 504;
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Best-effort public GitHub repository metadata lookup (returns null on rate limit or non-GitHub response).
+ *
+ * @param {string} repoSlug
+ * @param {{ fetchImpl?: typeof fetch, timeoutMs?: number }} [options]
+ */
+export async function fetchGithubRepoMeta(
+  repoSlug,
+  { fetchImpl = globalThis.fetch, timeoutMs = 3000 } = {},
+) {
+  if (!isGithubOwnerRepoSlug(repoSlug) || typeof fetchImpl !== "function") {
+    return null;
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetchImpl(`https://api.github.com/repos/${repoSlug}`, {
+      method: "GET",
+      headers: {
+        Accept: "application/vnd.github+json",
+        "User-Agent": "OpenCutaway/0.2",
+      },
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (!data || typeof data !== "object" || typeof data.stargazers_count !== "number") {
+      return null;
+    }
+    return {
+      source: "github-api",
+      full_name: data.full_name || repoSlug,
+      description: data.description || "",
+      stars: data.stargazers_count,
+      forks: typeof data.forks_count === "number" ? data.forks_count : null,
+      language: data.language || "",
+      license: data.license?.spdx_id || data.license?.name || "",
+      pushed_at: data.pushed_at || "",
+      homepage: data.homepage || "",
+      topics: Array.isArray(data.topics) ? data.topics : [],
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
 }

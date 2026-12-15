@@ -5,8 +5,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { validateCutawayScene } from "../src/schema.mjs";
 import {
+  compileFiscalSegmentsScene,
+  compileProteinScene,
   compileRepoOrUrlScene,
   detectTargetMode,
+  fetchGithubRepoMeta,
+  fetchUniProtMarkdown,
   isGithubOwnerRepoSlug,
   isSafePublicHttpsUrl,
   scrapeUrlWithFirecrawl,
@@ -24,18 +28,21 @@ function collapseHome(filePath) {
 
 function formatHelp() {
   return [
-    "Usage: opencutaway [target] [--preset firecrawl-repo|nvda|tp53] [--json] [--out <path>]",
+    "Usage: opencutaway [target] [--preset firecrawl-repo|nvda|tp53] [--fiscal-json <path>] [--json] [--out <path>]",
     "",
-    "Compile a receipt-pinned 3D CutawayScene from a verified preset or live keyless Firecrawl /v2/scrape.",
+    "Compile a receipt-pinned 3D CutawayScene from a verified preset, live keyless Firecrawl /v2/scrape, live UniProtKB/Swiss-Prot protein lookup, or Fiscal.ai JSON.",
     "",
     "Flags:",
-    "  --preset <id>   Load a bundled verified preset (firecrawl-repo | nvda | tp53)",
-    "  --json          Print raw validated CutawayScene JSON to stdout",
-    "  --out <path>    Write validated CutawayScene JSON to a file path",
-    "  --help, -h      Show this usage reference",
+    "  --preset <id>        Load a bundled verified preset (firecrawl-repo | nvda | tp53)",
+    "  --fiscal-json <path> Compile a Fiscal.ai { profile, segmentsPayload } JSON file",
+    "  --json               Print raw validated CutawayScene JSON to stdout",
+    "  --out <path>         Write validated CutawayScene JSON to a file path",
+    "  --help, -h           Show this usage reference",
     "",
     "Examples:",
     "  opencutaway https://github.com/firecrawl/firecrawl --json",
+    "  opencutaway BRCA1",
+    "  opencutaway protein:EGFR --json",
     "  opencutaway --preset nvda",
     "  opencutaway --preset tp53 --out ./tp53-scene.json",
   ].join("\n");
@@ -63,6 +70,7 @@ function parseArgs(argv) {
   const result = {
     target: "",
     preset: "",
+    fiscalJson: "",
     json: false,
     out: "",
     help: false,
@@ -115,8 +123,26 @@ function parseArgs(argv) {
       }
       continue;
     }
+    if (arg === "--fiscal-json") {
+      const value = argv[i + 1];
+      if (!value || value.startsWith("-")) {
+        result.error = "--fiscal-json requires a JSON file path";
+        return result;
+      }
+      result.fiscalJson = value.trim();
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--fiscal-json=")) {
+      result.fiscalJson = arg.slice("--fiscal-json=".length).trim();
+      if (!result.fiscalJson) {
+        result.error = "--fiscal-json requires a JSON file path";
+        return result;
+      }
+      continue;
+    }
     if (arg.startsWith("-")) {
-      result.error = `Unknown flag "${arg}". Valid flags: --preset, --json, --out, --help`;
+      result.error = `Unknown flag "${arg}". Valid flags: --preset, --fiscal-json, --json, --out, --help`;
       return result;
     }
     if (result.target) {
@@ -251,13 +277,32 @@ async function scrapeAndCompileUrl(candidateUrl) {
     err.exitCode = 2;
     throw err;
   }
-  const scraped = await scrapeUrlWithFirecrawl(candidateUrl, {
-    apiKey: process.env.FIRECRAWL_API_KEY || "",
-  });
+  // Keyless-first (0 credits) matching Worker + README guarantee; only fall back to FIRECRAWL_API_KEY on HTTP 429 rate limits
+  const fallbackKey = (process.env.FIRECRAWL_API_KEY || "").trim();
+  let scraped;
+  try {
+    scraped = await scrapeUrlWithFirecrawl(candidateUrl, { apiKey: "" });
+  } catch (keylessErr) {
+    if (!(fallbackKey && keylessErr?.status === 429)) throw keylessErr;
+    scraped = await scrapeUrlWithFirecrawl(candidateUrl, { apiKey: fallbackKey });
+  }
+  let repoMeta = null;
+  if (detectTargetMode(scraped.url) === "repo") {
+    try {
+      const parsed = new URL(scraped.url);
+      const parts = parsed.pathname.split("/").filter(Boolean);
+      if (parts.length === 2) {
+        repoMeta = await fetchGithubRepoMeta(`${parts[0]}/${parts[1]}`);
+      }
+    } catch {
+      repoMeta = null;
+    }
+  }
   return compileRepoOrUrlScene({
     url: scraped.url,
     targetUrl: candidateUrl,
     markdown: scraped.markdown,
+    repoMeta,
     observedAt: scraped.observedAt,
     keyless: scraped.keyless,
     creditCost: scraped.creditCost,
@@ -265,6 +310,19 @@ async function scrapeAndCompileUrl(candidateUrl) {
 }
 
 async function resolveScene(args) {
+  if (args.fiscalJson) {
+    const raw = await readFile(path.resolve(args.fiscalJson), "utf8");
+    const parsed = JSON.parse(raw);
+    const segmentsPayload = parsed?.segmentsPayload || parsed;
+    const profile = parsed?.profile || {};
+    return compileFiscalSegmentsScene({
+      ticker: args.target || parsed?.ticker || "",
+      profile,
+      segmentsPayload,
+      creditCost: 0,
+    });
+  }
+
   if (args.preset) {
     return await loadLocalPreset(args.preset);
   }
@@ -302,11 +360,24 @@ async function resolveScene(args) {
     return await scrapeAndCompileUrl(candidateUrl);
   }
 
+  if (mode === "protein") {
+    const fetched = await fetchUniProtMarkdown(target);
+    return compileProteinScene({
+      protein: fetched.protein,
+      uniprotMarkdown: fetched.uniprotMarkdown,
+      rawEntries: fetched.rawEntries,
+      releaseTag: fetched.releaseTag,
+      sourceTool: "uniprot:rest-api",
+      observedAt: fetched.observedAt,
+      creditCost: 0,
+    });
+  }
+
   const err = new Error(
-    `Custom ${mode} target "${target}" requires Alexandria structured data (not plain web scraping).`,
+    `Custom ticker target "${target}" requires structured Fiscal.ai segments JSON (not plain web scraping).`,
   );
   err.exitCode = 1;
-  err.help = `Run \`opencutaway --preset nvda\`, \`opencutaway --preset tp53\`, pass any public https:// URL, or specify ticker:${target.toUpperCase()} / protein:${target.toUpperCase()} (or UniProt accession) with the OpenCutaway Agent Skill.`;
+  err.help = `Run \`opencutaway --preset nvda\`, \`opencutaway --fiscal-json <file>\`, pass \`protein:${target.toUpperCase()}\` for a live 0-credit UniProt protein cutaway, or pass any public https:// URL.`;
   throw err;
 }
 
@@ -329,8 +400,8 @@ async function main() {
     return;
   }
 
-  if (!args.preset && !args.target) {
-    printStructuredError("Missing target or --preset flag.", "Run `opencutaway --help` for usage.", args.json);
+  if (!args.preset && !args.target && !args.fiscalJson) {
+    printStructuredError("Missing target, --preset, or --fiscal-json flag.", "Run `opencutaway --help` for usage.", args.json);
     process.exitCode = 2;
     return;
   }

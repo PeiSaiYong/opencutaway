@@ -1,7 +1,13 @@
 import * as THREE from './vendor/three-0.187.0.min.js';
+import {
+  buildSolidGeometry as createSolidGeometry,
+  computeExplodePlan,
+  cutInTwo,
+  measureActiveOverlaps,
+} from './explode-solver.mjs';
 
 const DEFAULT_PRESET_ID = 'firecrawl-repo';
-const DEFAULT_EXPLODE_PCT = 72;
+const DEFAULT_EXPLODE_PCT = 100;
 const SELECT_HEX = 0xf97316;
 const UNVERIFIED_HEX = 0xf59e0b;
 const AXIS_HEX = 0x38bdf8;
@@ -82,6 +88,8 @@ const state = {
   labelsEnabled: true,
   rendererMode: 'webgl',
   isSubmitting: false,
+  holdView: false,
+  userZoomed: false,
   orbit: {
     azimuth: THREE.MathUtils.degToRad(38),
     elevation: THREE.MathUtils.degToRad(26),
@@ -105,9 +113,14 @@ let ctx2d = null;
 let solidEntries = [];
 let layerButtonsById = new Map();
 let calloutButtonsById = new Map();
+let pillMetricsById = new Map();
+let cachedPillMaxWidth = 0;
+let lastCalloutSideById = new Map();
 let visibleCalloutIds = [];
 let rafPending = false;
 let loadRequestToken = 0;
+let activeSubmitController = null;
+let layerStripObserver = null;
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const _projVec = new THREE.Vector3();
@@ -375,8 +388,9 @@ function syncExplodeSliderUI(pct) {
   const value = clamp(Math.round(Number(pct) || 0), 0, 100);
   const minVal = dom.explodeSlider.min || '0';
   const maxVal = dom.explodeSlider.max || '100';
+  const valueText = value === 0 ? '0% Together' : (value === 100 ? '100% Apart' : `${value}% Apart`);
   dom.explodeSlider.value = String(value);
-  dom.explodeSlider.setAttribute('aria-valuetext', `${value}%`);
+  dom.explodeSlider.setAttribute('aria-valuetext', valueText);
   // Sync custom properties explicitly so Safari (without typed attr()) renders active fill accurately
   dom.explodeSlider.style.setProperty('--attr-min', minVal);
   dom.explodeSlider.style.setProperty('--attr-max', maxVal);
@@ -483,7 +497,7 @@ function initRenderer() {
         renderer.setClearColor(0x090d14, 0);
 
         threeScene = new THREE.Scene();
-        camera = new THREE.PerspectiveCamera(42, 16 / 9, 0.1, 220);
+        camera = new THREE.PerspectiveCamera(42, 16 / 9, 0.1, 320);
 
         const ambient = new THREE.AmbientLight(0xdbe7f5, 0.8);
         const hemi = new THREE.HemisphereLight(0x93c5fd, 0x0f172a, 0.88);
@@ -541,26 +555,23 @@ function disposeGroup(group) {
 }
 
 function buildSolidGeometry(solid) {
-  const sx = Math.max(0.08, Number(solid.size?.[0]) || 1);
-  const sy = Math.max(0.08, Number(solid.size?.[1]) || 1);
-  const sz = Math.max(0.08, Number(solid.size?.[2]) || 1);
+  return createSolidGeometry(THREE, solid);
+}
 
-  switch (solid.kind) {
-    case 'cyl':
-      return new THREE.CylinderGeometry(sx, sz, sy, 32);
-    case 'ball': {
-      const geo = new THREE.SphereGeometry(sx, 32, 24);
-      geo.scale(1, sy / sx, sz / sx);
-      return geo;
-    }
-    case 'ring':
-      return new THREE.TorusGeometry(sx, sy, 16, 48);
-    case 'tube':
-      return new THREE.CylinderGeometry(sx, sz, sy, 32, 1, true);
-    case 'box':
-    default:
-      return new THREE.BoxGeometry(sx, sy, sz);
+function buildRingCenterlineGeometry(majorRadius, segments = 64) {
+  const vertices = [];
+  const r = Math.max(0.12, majorRadius);
+  for (let i = 0; i < segments; i += 1) {
+    const a0 = (i / segments) * Math.PI * 2;
+    const a1 = ((i + 1) / segments) * Math.PI * 2;
+    vertices.push(
+      Math.cos(a0) * r, Math.sin(a0) * r, 0,
+      Math.cos(a1) * r, Math.sin(a1) * r, 0
+    );
   }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
+  return geo;
 }
 
 function buildBallMeridianGeometry(sx, sy, sz, segments = 48) {
@@ -602,28 +613,26 @@ function buildBallMeridianGeometry(sx, sy, sz, segments = 48) {
   return geo;
 }
 
-function buildEdgeGeometry(solid, mainGeo) {
+function buildEdgeGeometry(solid, mainGeo, isSplitHalf = false) {
   const sx = Math.max(0.08, Number(solid.size?.[0]) || 1);
   const sy = Math.max(0.08, Number(solid.size?.[1]) || 1);
   const sz = Math.max(0.08, Number(solid.size?.[2]) || 1);
   const isUnverified = solid.evidenceTier === 'unverified';
 
+  if (isSplitHalf) {
+    return new THREE.EdgesGeometry(mainGeo, 24);
+  }
+
   if (solid.kind === 'ball') {
-    if (isUnverified) {
-      const lowSphere = new THREE.SphereGeometry(sx * 1.004, 14, 10);
-      lowSphere.scale(1, sy / sx, sz / sx);
-      const wire = new THREE.WireframeGeometry(lowSphere);
-      lowSphere.dispose();
-      return wire;
-    }
     return buildBallMeridianGeometry(sx, sy, sz);
   }
 
   if (solid.kind === 'ring') {
-    const lowTorus = new THREE.TorusGeometry(sx, sy * 1.01, isUnverified ? 10 : 12, isUnverified ? 28 : 36);
-    const out = isUnverified
-      ? new THREE.WireframeGeometry(lowTorus)
-      : new THREE.EdgesGeometry(lowTorus, 16);
+    if (isUnverified) {
+      return buildRingCenterlineGeometry(sx + sy * 1.15, 72);
+    }
+    const lowTorus = new THREE.TorusGeometry(sx, sy * 1.01, 12, 36);
+    const out = new THREE.EdgesGeometry(lowTorus, 16);
     lowTorus.dispose();
     return out;
   }
@@ -708,29 +717,57 @@ function buildSceneHelpers(scene) {
   helperRoot.add(cutawayPlaneHelper);
 }
 
+function getActivePieceBoxes() {
+  const boxes = [];
+  for (const entry of solidEntries) {
+    if (state.rendererMode === 'webgl') {
+      if (entry.isSplitShell && entry.meshBack) {
+        entry.meshBack.updateWorldMatrix(true, false);
+        boxes.push(new THREE.Box3().setFromObject(entry.meshBack));
+        if (!state.cutawayEnabled && entry.meshFront && entry.frontHolder?.visible) {
+          entry.meshFront.updateWorldMatrix(true, false);
+          boxes.push(new THREE.Box3().setFromObject(entry.meshFront));
+        }
+        continue;
+      }
+      if (entry.mesh) {
+        entry.mesh.updateWorldMatrix(true, false);
+        boxes.push(new THREE.Box3().setFromObject(entry.mesh));
+        continue;
+      }
+    }
+    if (entry.baseBox) {
+      const off = entry.currentOffset || new THREE.Vector3();
+      boxes.push(entry.baseBox.clone().translate(off));
+    } else {
+      const [wx, wy, wz] = entry.worldPos || [0, 0, 0];
+      const sx = Number(entry.solid.size?.[0]) || 1;
+      const sy = Number(entry.solid.size?.[1]) || 1;
+      const sz = Number(entry.solid.size?.[2]) || 1;
+      boxes.push(new THREE.Box3(
+        new THREE.Vector3(wx - sx * 0.5, wy - sy * 0.5, wz - sz * 0.5),
+        new THREE.Vector3(wx + sx * 0.5, wy + sy * 0.5, wz + sz * 0.5)
+      ));
+    }
+  }
+  return boxes;
+}
+
 function getSceneBounds() {
-  if (solidEntries.length === 0) {
+  const pieceBoxes = getActivePieceBoxes();
+  if (pieceBoxes.length === 0) {
     return {
       minY: -2,
       maxY: 2,
       center: new THREE.Vector3(0, 0, 0),
       radius: 5,
+      box: new THREE.Box3(new THREE.Vector3(-2, -2, -2), new THREE.Vector3(2, 2, 2)),
+      pieceBoxes: [],
     };
   }
   const box = new THREE.Box3();
-  const pt = new THREE.Vector3();
-  for (const entry of solidEntries) {
-    const [wx, wy, wz] = entry.worldPos;
-    const sx = Number(entry.solid.size?.[0]) || 1;
-    const sy = Number(entry.solid.size?.[1]) || 1;
-    const sz = Number(entry.solid.size?.[2]) || 1;
-    const rx = entry.solid.kind === 'box' ? sx * 0.5 : sx;
-    const ry = entry.solid.kind === 'box' || entry.solid.kind === 'cyl' || entry.solid.kind === 'tube'
-      ? sy * 0.5
-      : (entry.solid.kind === 'ring' ? sx + sy : sy);
-    const rz = entry.solid.kind === 'box' ? sz * 0.5 : (entry.solid.kind === 'ring' ? sx + sy : sz);
-    box.expandByPoint(pt.set(wx - rx, wy - ry, wz - rz));
-    box.expandByPoint(pt.set(wx + rx, wy + ry, wz + rz));
+  for (const pb of pieceBoxes) {
+    if (!pb.isEmpty()) box.union(pb);
   }
   const center = new THREE.Vector3();
   const size = new THREE.Vector3();
@@ -740,14 +777,16 @@ function getSceneBounds() {
     minY: box.min.y,
     maxY: box.max.y,
     center,
-    radius: Math.max(3, size.length() * 0.5),
+    radius: Math.max(2.5, size.length() * 0.5),
+    box,
+    pieceBoxes,
   };
 }
 
 function updateHelperPositions(bounds) {
   if (!state.scene || state.rendererMode !== 'webgl') return;
   if (floorGrid) {
-    floorGrid.position.y = bounds.minY - 0.95;
+    floorGrid.position.y = bounds.minY - 0.85;
   }
   if (explodeAxisLine) {
     const axisRaw = Array.isArray(state.scene.explodeAxis) && state.scene.explodeAxis.length === 3
@@ -761,7 +800,7 @@ function updateHelperPositions(bounds) {
     if (axisVec.lengthSq() < 1e-6) axisVec.set(0, 1, 0);
     axisVec.normalize();
 
-    const span = Math.max(4.5, (bounds.maxY - bounds.minY) * 0.65 + 1.6);
+    const span = Math.max(4.0, (bounds.maxY - bounds.minY) * 0.55 + 1.2);
     const start = bounds.center.clone().addScaledVector(axisVec, -span);
     const end = bounds.center.clone().addScaledVector(axisVec, span);
     const posAttr = explodeAxisLine.geometry.getAttribute('position');
@@ -772,7 +811,6 @@ function updateHelperPositions(bounds) {
   }
   if (cutawayPlaneHelper) {
     const planePoint = clipPlane.normal.clone().multiplyScalar(-clipPlane.constant);
-    // Project bounds center onto the cutting plane so the helper frame stays centered on the cutaway
     const distFromPlane = clipPlane.distanceToPoint(bounds.center);
     cutawayPlaneHelper.position.copy(bounds.center).addScaledVector(clipPlane.normal, -distFromPlane);
     if (!Number.isFinite(cutawayPlaneHelper.position.x)) {
@@ -781,59 +819,83 @@ function updateHelperPositions(bounds) {
   }
 }
 
-function updateExplodePositions() {
+function updateExplodePositions({ render = true } = {}) {
   if (!state.scene) return;
-  const t = state.explodePct / 100;
-  const localT = Math.max(0, (t - 0.35) / 0.65);
+  const t = clamp(state.explodePct / 100, 0, 1);
 
   for (const entry of solidEntries) {
     const pos = entry.solid.position || [0, 0, 0];
-    const gOff = entry.group?.explodeOffset || [0, 0, 0];
-    const lOff = entry.solid.localExplodeOffset || [0, 0, 0];
+    const px = Number(pos[0] || 0);
+    const py = Number(pos[1] || 0);
+    const pz = Number(pos[2] || 0);
 
-    const wx = Number(pos[0] || 0) + Number(gOff[0] || 0) * t + Number(lOff[0] || 0) * localT;
-    const wy = Number(pos[1] || 0) + Number(gOff[1] || 0) * t + Number(lOff[1] || 0) * localT;
-    const wz = Number(pos[2] || 0) + Number(gOff[2] || 0) * t + Number(lOff[2] || 0) * localT;
-
-    entry.worldPos = [wx, wy, wz];
-    if (entry.holder) {
-      entry.holder.position.set(wx, wy, wz);
-      entry.holder.updateMatrixWorld(true);
+    if (entry.isSplitShell && entry.backHolder && entry.frontHolder) {
+      const ba = entry.backAway || new THREE.Vector3();
+      const fa = entry.frontAway || new THREE.Vector3();
+      const bx = px + ba.x * t;
+      const by = py + ba.y * t;
+      const bz = pz + ba.z * t;
+      entry.backHolder.position.set(bx, by, bz);
+      entry.frontHolder.position.set(px + fa.x * t, py + fa.y * t, pz + fa.z * t);
+      entry.backHolder.updateMatrixWorld(true);
+      entry.frontHolder.updateMatrixWorld(true);
+      entry.worldPos = [bx, by, bz];
+      entry.currentOffset = ba.clone().multiplyScalar(t);
+    } else {
+      const aw = entry.away || new THREE.Vector3();
+      const wx = px + aw.x * t;
+      const wy = py + aw.y * t;
+      const wz = pz + aw.z * t;
+      entry.worldPos = [wx, wy, wz];
+      entry.currentOffset = aw.clone().multiplyScalar(t);
+      if (entry.holder) {
+        entry.holder.position.set(wx, wy, wz);
+        entry.holder.updateMatrixWorld(true);
+      }
     }
   }
 
   const bounds = getSceneBounds();
-  const isFloatingDock = window.innerWidth > 960;
-  const dockOffsetY = isFloatingDock ? -0.65 : 0;
-  state.orbit.target.set(bounds.center.x, bounds.center.y + dockOffsetY, bounds.center.z);
   updateHelperPositions(bounds);
-  updateCameraFromOrbit();
-  renderFrame();
+  fitCameraToSafeViewport(false, { expandOnly: state.holdView });
+  if (render) {
+    renderFrame();
+  }
 }
 
-function applyCutawayClipping() {
+function applyCutawayClipping({ render = true } = {}) {
   syncCutawayButtonUI();
   if (state.rendererMode === 'webgl' && renderer) {
-    renderer.localClippingEnabled = state.cutawayEnabled;
+    let hasUnSplitClippable = false;
     const hasClippable = solidEntries.some((entry) => Boolean(entry.solid.clippable));
     for (const entry of solidEntries) {
-      if (entry.solid.clippable) {
+      if (entry.isSplitShell && entry.frontHolder) {
+        entry.frontHolder.visible = !state.cutawayEnabled;
+      } else if (entry.solid.clippable && entry.material && entry.edgeMaterial) {
+        hasUnSplitClippable = true;
         const planes = state.cutawayEnabled ? [clipPlane] : [];
         entry.material.clippingPlanes = planes;
         entry.edgeMaterial.clippingPlanes = planes;
         entry.material.needsUpdate = true;
       }
     }
+    renderer.localClippingEnabled = Boolean(state.cutawayEnabled && hasUnSplitClippable);
     if (cutawayPlaneHelper) {
       cutawayPlaneHelper.visible = Boolean(state.cutawayEnabled && hasClippable);
     }
   }
-  renderFrame();
+  if (!state.holdView) {
+    fitCameraToSafeViewport(false);
+  }
+  if (render) {
+    renderFrame();
+  }
 }
 
-function applySelectionStyles() {
+function applySelectionStyles({ render = true } = {}) {
   for (const entry of solidEntries) {
     const isSelected = entry.solid.id === state.selectedSolidId;
+    const isUnverified = entry.solid.evidenceTier === 'unverified';
     const btn = layerButtonsById.get(entry.solid.id);
     if (btn) {
       btn.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
@@ -848,8 +910,8 @@ function applySelectionStyles() {
 
     if (entry.material && entry.edgeMaterial) {
       if (isSelected) {
-        entry.material.emissive.setHex(SELECT_HEX);
-        entry.material.emissiveIntensity = entry.solid.role === 'shell' ? 0.3 : 0.48;
+        entry.material.emissive.setHex(isUnverified ? UNVERIFIED_HEX : SELECT_HEX);
+        entry.material.emissiveIntensity = isUnverified ? 0.22 : (entry.solid.role === 'shell' ? 0.28 : 0.46);
         entry.edgeMaterial.color.setHex(SELECT_HEX);
         entry.edgeMaterial.opacity = 1.0;
       } else {
@@ -860,7 +922,9 @@ function applySelectionStyles() {
       }
     }
   }
-  renderFrame();
+  if (render) {
+    renderFrame();
+  }
 }
 
 function formatCreditLabel(scene) {
@@ -953,11 +1017,11 @@ function renderReceipt(solidId) {
   }
 }
 
-function selectSolid(solidId, { scrollButtonIntoView = false } = {}) {
+function selectSolid(solidId, { scrollButtonIntoView = false, render = true } = {}) {
   const entry = solidEntries.find((item) => item.solid.id === solidId);
   if (!entry) return;
   state.selectedSolidId = entry.solid.id;
-  applySelectionStyles();
+  applySelectionStyles({ render });
   renderReceipt(entry.solid.id);
 
   if (scrollButtonIntoView) {
@@ -1014,6 +1078,63 @@ function buildLayerStrip(scene) {
   }
 
   dom.layerStrip.replaceChildren(...nodes);
+  initLayerStripScrollHints();
+}
+
+function initLayerStripScrollHints() {
+  if (!dom.layerStrip) return;
+  if (layerStripObserver) {
+    layerStripObserver.disconnect();
+    layerStripObserver = null;
+  }
+  dom.layerStrip.classList.remove('more-start', 'more-end');
+  if (typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('animation-timeline', 'scroll()')) {
+    return;
+  }
+  if (typeof IntersectionObserver !== 'function') return;
+  const first = dom.layerStrip.firstElementChild;
+  const last = dom.layerStrip.lastElementChild;
+  if (!first || !last) return;
+  layerStripObserver = new IntersectionObserver(
+    (entries) => {
+      for (const { target, intersectionRatio } of entries) {
+        if (target === first) dom.layerStrip.classList.toggle('more-start', intersectionRatio < 1);
+        if (target === last) dom.layerStrip.classList.toggle('more-end', intersectionRatio < 1);
+      }
+    },
+    { root: dom.layerStrip, threshold: 1, rootMargin: '1px' }
+  );
+  layerStripObserver.observe(first);
+  layerStripObserver.observe(last);
+}
+
+function measureCalloutPillMetrics(maxPillWidth) {
+  pillMetricsById = new Map();
+  cachedPillMaxWidth = maxPillWidth;
+  if (!dom.calloutLayer || calloutButtonsById.size === 0) return;
+
+  const wasLayerHidden = dom.calloutLayer.hidden;
+  dom.calloutLayer.hidden = false;
+  const prevVis = [];
+  for (const [id, btn] of calloutButtonsById.entries()) {
+    prevVis.push([btn, btn.hidden, btn.style.visibility]);
+    btn.style.maxWidth = `${maxPillWidth}px`;
+    btn.style.visibility = 'hidden';
+    btn.hidden = false;
+    void id;
+  }
+  // Single batched layout read pass (zero per-frame reflow thrashing)
+  for (const [id, btn] of calloutButtonsById.entries()) {
+    pillMetricsById.set(id, {
+      w: Math.min(maxPillWidth, btn.offsetWidth || maxPillWidth),
+      h: btn.offsetHeight || 26,
+    });
+  }
+  for (const [btn, wasHidden, oldVis] of prevVis) {
+    btn.hidden = wasHidden;
+    btn.style.visibility = oldVis;
+  }
+  dom.calloutLayer.hidden = wasLayerHidden;
 }
 
 function buildCalloutNodes(scene) {
@@ -1056,6 +1177,9 @@ function buildCalloutNodes(scene) {
 
   dom.calloutLayer.replaceChildren(...nodes);
   dom.calloutSvg.replaceChildren();
+  pillMetricsById = new Map();
+  cachedPillMaxWidth = 0;
+  lastCalloutSideById = new Map();
 }
 
 function projectWorldPoint(wx, wy, wz, width, height) {
@@ -1164,6 +1288,38 @@ function getLocalSurfaceSamples(solid) {
   return pts;
 }
 
+function getAllPickableMeshes() {
+  const meshes = [];
+  for (const entry of solidEntries) {
+    if (entry.isSplitShell) {
+      if (entry.meshBack) meshes.push(entry.meshBack);
+      if (!state.cutawayEnabled && entry.meshFront && entry.frontHolder?.visible) {
+        meshes.push(entry.meshFront);
+      }
+    } else if (entry.mesh) {
+      meshes.push(entry.mesh);
+    }
+  }
+  return meshes;
+}
+
+function getGeometryFaceCentroids(geometry, maxSamples = 56) {
+  const pos = geometry?.getAttribute('position');
+  if (!pos || pos.count < 3) return [];
+  const triCount = Math.floor(pos.count / 3);
+  const step = Math.max(1, Math.floor(triCount / maxSamples));
+  const pts = [];
+  for (let t = 0; t < triCount; t += step) {
+    const i = t * 3;
+    pts.push([
+      (pos.getX(i) + pos.getX(i + 1) + pos.getX(i + 2)) / 3,
+      (pos.getY(i) + pos.getY(i + 1) + pos.getY(i + 2)) / 3,
+      (pos.getZ(i) + pos.getZ(i + 1) + pos.getZ(i + 2)) / 3,
+    ]);
+  }
+  return pts;
+}
+
 function resolvePickWinnerAtNdc(ndcX, ndcY, allMeshes, entryById) {
   if (state.rendererMode !== 'webgl' || !camera || allMeshes.length === 0) return null;
   pointerNdc.set(ndcX, ndcY);
@@ -1174,7 +1330,7 @@ function resolvePickWinnerAtNdc(ndcX, ndcY, allMeshes, entryById) {
   const validHits = rawHits.filter((hit) => {
     const entry = entryById.get(hit.object.userData.solidId);
     if (!entry) return false;
-    if (state.cutawayEnabled && entry.solid.clippable) {
+    if (!entry.isSplitShell && state.cutawayEnabled && entry.solid.clippable) {
       return clipPlane.distanceToPoint(hit.point) >= -0.001;
     }
     return true;
@@ -1255,7 +1411,7 @@ function collectVisibleSurfaceAnchors(entry, width, height, forbiddenRects = [])
     return true;
   };
 
-  if (state.rendererMode !== 'webgl' || !entry.mesh) {
+  if (state.rendererMode !== 'webgl' || (!entry.mesh && !entry.meshBack)) {
     const [wx, wy, wz] = entry.worldPos;
     const pt = projectWorldPoint(wx, wy, wz, width, height);
     if (!pt) return [];
@@ -1271,34 +1427,48 @@ function collectVisibleSurfaceAnchors(entry, width, height, forbiddenRects = [])
     }];
   }
 
-  entry.mesh.updateWorldMatrix(true, false);
-  const localPts = entry.localSamples || getLocalSurfaceSamples(entry.solid);
-  entry.localSamples = localPts;
   const worldPt = new THREE.Vector3();
   const visible = [];
   const seenPixels = new Set();
 
-  for (const [lx, ly, lz] of localPts) {
-    worldPt.set(lx, ly, lz).applyMatrix4(entry.mesh.matrixWorld);
-    if (state.cutawayEnabled && entry.solid.clippable && clipPlane.distanceToPoint(worldPt) < 0.03) {
-      continue;
+  const pushSampleFromMesh = (mesh, localPts, checkClipPlane) => {
+    mesh.updateWorldMatrix(true, false);
+    for (const [lx, ly, lz] of localPts) {
+      worldPt.set(lx, ly, lz).applyMatrix4(mesh.matrixWorld);
+      if (checkClipPlane && state.cutawayEnabled && entry.solid.clippable && clipPlane.distanceToPoint(worldPt) < 0.03) {
+        continue;
+      }
+      const proj = projectWorldPoint(worldPt.x, worldPt.y, worldPt.z, width, height);
+      if (!proj) continue;
+      const rx = Math.round(proj.x);
+      const ry = Math.round(proj.y);
+      if (!isAllowedPixel(rx, ry)) continue;
+      const key = `${rx},${ry}`;
+      if (seenPixels.has(key)) continue;
+      seenPixels.add(key);
+      visible.push({
+        x: rx,
+        y: ry,
+        z: proj.z,
+        ndcX: (rx / width) * 2 - 1,
+        ndcY: -(ry / height) * 2 + 1,
+      });
     }
-    const proj = projectWorldPoint(worldPt.x, worldPt.y, worldPt.z, width, height);
-    if (!proj) continue;
-    const rx = Math.round(proj.x);
-    const ry = Math.round(proj.y);
-    if (!isAllowedPixel(rx, ry)) continue;
-    const key = `${rx},${ry}`;
-    if (seenPixels.has(key)) continue;
-    seenPixels.add(key);
-    visible.push({
-      x: rx,
-      y: ry,
-      z: proj.z,
-      ndcX: (rx / width) * 2 - 1,
-      ndcY: -(ry / height) * 2 + 1,
-    });
+  };
+
+  if (entry.isSplitShell && entry.meshBack) {
+    entry.backLocalSamples = entry.backLocalSamples || getGeometryFaceCentroids(entry.meshBack.geometry, 52);
+    pushSampleFromMesh(entry.meshBack, entry.backLocalSamples, false);
+    if (!state.cutawayEnabled && entry.meshFront && entry.frontHolder?.visible) {
+      entry.frontLocalSamples = entry.frontLocalSamples || getGeometryFaceCentroids(entry.meshFront.geometry, 36);
+      pushSampleFromMesh(entry.meshFront, entry.frontLocalSamples, false);
+    }
+    return visible;
   }
+
+  const localPts = entry.localSamples || getLocalSurfaceSamples(entry.solid);
+  entry.localSamples = localPts;
+  pushSampleFromMesh(entry.mesh, localPts, true);
   return visible;
 }
 
@@ -1319,8 +1489,8 @@ function collectRankedSideAnchors(entry, candidates, side, allMeshes, entryById,
     return scoreA - scoreB;
   });
 
-  if (state.rendererMode !== 'webgl' || !entry.mesh) {
-    return ranked.slice(0, 18);
+  if (state.rendererMode !== 'webgl' || (!entry.mesh && !entry.meshBack)) {
+    return ranked.slice(0, 14);
   }
 
   // Only accept pixels where clicking the exact anchor selects this exact solid
@@ -1330,7 +1500,7 @@ function collectRankedSideAnchors(entry, candidates, side, allMeshes, entryById,
     const pick = resolvePickWinnerAtNdc(pt.ndcX, pt.ndcY, allMeshes, entryById);
     if (pick && pick.winnerId === entry.solid.id) {
       winners.push(pt);
-      if (winners.length >= 18) break;
+      if (winners.length >= 12) break;
     }
   }
   return winners;
@@ -1357,9 +1527,20 @@ function segmentsIntersect(a, b, c, d) {
   return false;
 }
 
+function getPillDims(solidId, maxPillWidth, fallbackH = 26) {
+  const cached = pillMetricsById.get(solidId);
+  if (cached) {
+    return { w: Math.min(maxPillWidth, cached.w), h: cached.h };
+  }
+  const btn = calloutButtonsById.get(solidId);
+  return {
+    w: Math.min(maxPillWidth, btn?.offsetWidth || maxPillWidth),
+    h: btn?.offsetHeight || fallbackH,
+  };
+}
+
 function computeLeaderGeometry(item, railPad, maxPillWidth, width, isCompact, railGutterX) {
-  const btn = calloutButtonsById.get(item.entry.solid.id);
-  const pillW = Math.min(maxPillWidth, btn?.offsetWidth || maxPillWidth);
+  const { w: pillW } = getPillDims(item.entry.solid.id, maxPillWidth);
   const pillEdgeX = item.side === 'left'
     ? railPad + pillW + 2
     : width - railPad - pillW - 2;
@@ -1538,8 +1719,12 @@ function updateCalloutsOverlay() {
   const isFloatingDock = window.innerWidth > 960;
   const railPad = isCompact ? 6 : 14;
   const maxPillWidth = isCompact
-    ? Math.min(110, Math.floor(width * 0.28))
+    ? Math.min(118, Math.floor(width * 0.30))
     : Math.min(268, Math.floor(width * 0.28));
+
+  if (cachedPillMaxWidth !== maxPillWidth || pillMetricsById.size !== calloutButtonsById.size) {
+    measureCalloutPillMetrics(maxPillWidth);
+  }
 
   // Measure safe top/bottom bounds and forbidden anchor rects cleanly away from hint and floating dock
   const frameRect = dom.stageCanvasFrame ? dom.stageCanvasFrame.getBoundingClientRect() : canvasRect;
@@ -1584,7 +1769,7 @@ function updateCalloutsOverlay() {
     : clamp(Math.floor(usableHeight / rowGap) + 1, 3, 9);
   const totalBudget = isCompact ? Math.min(6, maxPerSide * 2) : maxPerSide * 2;
 
-  const allMeshes = solidEntries.map((e) => e.mesh).filter(Boolean);
+  const allMeshes = getAllPickableMeshes();
   const entryById = new Map(solidEntries.map((e) => [e.solid.id, e]));
 
   // Pre-filter strictly to solids that have visible unblocked surface geometry inside the camera frustum
@@ -1650,19 +1835,27 @@ function updateCalloutsOverlay() {
     });
   }
 
-  // Assign left vs right rail cleanly while respecting which rails have valid corridor anchors
+  // Assign left vs right rail cleanly with side hysteresis so labels don't jump rails during slider scrubs
   const leftRail = [];
   const rightRail = [];
   const centered = [];
   const centerBand = isCompact ? 14 : 24;
+  const hysteresisBand = isCompact ? 22 : 36;
 
   for (const item of projectedItems) {
+    const prevSide = lastCalloutSideById.get(item.entry.solid.id);
     if (item.leftCandidates.length === 0) {
       item.side = 'right';
       rightRail.push(item);
     } else if (item.rightCandidates.length === 0) {
       item.side = 'left';
       leftRail.push(item);
+    } else if (prevSide === 'left' && item.cx < centerX + hysteresisBand) {
+      item.side = 'left';
+      leftRail.push(item);
+    } else if (prevSide === 'right' && item.cx > centerX - hysteresisBand) {
+      item.side = 'right';
+      rightRail.push(item);
     } else if (item.cx < centerX - centerBand) {
       item.side = 'left';
       leftRail.push(item);
@@ -1764,7 +1957,7 @@ function updateCalloutsOverlay() {
     if (btn) btn.hidden = true;
   }
 
-  // Show chosen pills and measure actual rendered height to guarantee zero vertical overlap
+  // Show chosen pills using cached metrics (zero per-frame DOM reflow thrashing)
   let measuredGap = rowGap;
   let measuredHalfH = isCompact ? 12 : 14;
   for (const item of [...leftRail, ...rightRail]) {
@@ -1772,7 +1965,7 @@ function updateCalloutsOverlay() {
     if (!btn) continue;
     btn.hidden = false;
     btn.style.maxWidth = `${maxPillWidth}px`;
-    const h = btn.offsetHeight;
+    const { h } = getPillDims(item.entry.solid.id, maxPillWidth, measuredHalfH * 2);
     if (h > 0) {
       measuredGap = Math.max(measuredGap, Math.ceil(h) + 5);
       measuredHalfH = Math.max(measuredHalfH, Math.ceil(h / 2) + 2);
@@ -1790,9 +1983,7 @@ function updateCalloutsOverlay() {
 
   // Enforce zero-anchor-under-pill clearance: drop or shift any item whose anchor sits underneath a pill box
   const pillRectOf = (item, pad = 4) => {
-    const btn = calloutButtonsById.get(item.entry.solid.id);
-    const pw = Math.min(maxPillWidth, btn?.offsetWidth || maxPillWidth);
-    const ph = btn?.offsetHeight || (measuredHalfH * 2);
+    const { w: pw, h: ph } = getPillDims(item.entry.solid.id, maxPillWidth, measuredHalfH * 2);
     const left = item.side === 'left' ? railPad : width - railPad - pw;
     return {
       left: left - pad,
@@ -1854,7 +2045,7 @@ function updateCalloutsOverlay() {
 
   // Compute shared per-rail vertical routing gutter cleanly between pills and anchors
   const leftMaxPillEdge = leftRail.reduce((mx, it) => {
-    const pw = Math.min(maxPillWidth, calloutButtonsById.get(it.entry.solid.id)?.offsetWidth || maxPillWidth);
+    const { w: pw } = getPillDims(it.entry.solid.id, maxPillWidth);
     return Math.max(mx, railPad + pw + 2);
   }, railPad + 60);
   const leftMinAnchorX = leftRail.reduce((mn, it) => Math.min(mn, it.ax), width);
@@ -1863,7 +2054,7 @@ function updateCalloutsOverlay() {
     : leftMaxPillEdge + 6;
 
   const rightMinPillEdge = rightRail.reduce((mn, it) => {
-    const pw = Math.min(maxPillWidth, calloutButtonsById.get(it.entry.solid.id)?.offsetWidth || maxPillWidth);
+    const { w: pw } = getPillDims(it.entry.solid.id, maxPillWidth);
     return Math.min(mn, width - railPad - pw - 2);
   }, width - railPad - 60);
   const rightMaxAnchorX = rightRail.reduce((mx, it) => Math.max(mx, it.ax), 0);
@@ -2013,6 +2204,7 @@ function updateCalloutsOverlay() {
 
     svgNodes.push(polyline, anchorDot, pillDot);
     nextVisibleIds.push(solid.id);
+    lastCalloutSideById.set(solid.id, item.side);
   }
 
   dom.calloutSvg.replaceChildren(...svgNodes);
@@ -2029,27 +2221,112 @@ function chooseInitialSolid(scene) {
   return solids[0].id;
 }
 
-function resetCameraForScene(scene) {
-  const cam = scene?.camera || {};
-  const az = Number.isFinite(Number(cam.azimuthDeg)) ? Number(cam.azimuthDeg) : 38;
-  const el = Number.isFinite(Number(cam.elevationDeg)) ? Number(cam.elevationDeg) : 26;
-  const baseDistance = Number.isFinite(Number(cam.distance)) ? Number(cam.distance) : 13.5;
+function fitCameraToSafeViewport(resetAngles = false, { expandOnly = false } = {}) {
+  if (!state.scene || !activeCanvas) return;
+  if (resetAngles) {
+    state.userZoomed = false;
+    const cam = state.scene.camera || {};
+    const az = Number.isFinite(Number(cam.azimuthDeg)) ? Number(cam.azimuthDeg) : 38;
+    const el = Number.isFinite(Number(cam.elevationDeg)) ? Number(cam.elevationDeg) : 26;
+    state.orbit.azimuth = THREE.MathUtils.degToRad(az);
+    state.orbit.elevation = clamp(THREE.MathUtils.degToRad(el), -1.35, 1.35);
+  }
 
   const bounds = getSceneBounds();
-  const width = Math.max(1, activeCanvas.clientWidth || 800);
-  const height = Math.max(1, activeCanvas.clientHeight || 500);
+  const canvasRect = activeCanvas.getBoundingClientRect();
+  const width = Math.max(160, canvasRect.width || activeCanvas.clientWidth || 800);
+  const height = Math.max(140, canvasRect.height || activeCanvas.clientHeight || 500);
   const aspect = width / height;
-  const aspectBoost = aspect < 1 ? Math.min(1.45, 1 / Math.sqrt(aspect)) : 1;
-  const compactBoost = width < 520 ? 1.48 : 1;
-  const narrowBoost = Math.max(aspectBoost, compactBoost);
+  const isCompact = width < 580;
   const isFloatingDock = window.innerWidth > 960;
-  const dockOffsetY = isFloatingDock ? -0.65 : 0;
 
-  state.orbit.azimuth = THREE.MathUtils.degToRad(az);
-  state.orbit.elevation = clamp(THREE.MathUtils.degToRad(el), -1.35, 1.35);
-  state.orbit.distance = clamp(Math.max(baseDistance * 1.12, bounds.radius * 2.42) * narrowBoost, 5, 38);
-  state.orbit.target.set(bounds.center.x, bounds.center.y + dockOffsetY, bounds.center.z);
+  let safeTop = isCompact ? 16 : 48;
+  let safeBottom = height - 16;
+  const frameRect = dom.stageCanvasFrame ? dom.stageCanvasFrame.getBoundingClientRect() : canvasRect;
+  const hintEl = dom.stageCanvasFrame ? dom.stageCanvasFrame.querySelector('.viewport-hint') : null;
+  if (hintEl && !isCompact) {
+    const hr = hintEl.getBoundingClientRect();
+    if (hr.height > 0) {
+      safeTop = Math.max(safeTop, Math.ceil(hr.bottom - frameRect.top) + 16);
+    }
+  }
+  if (isFloatingDock && dom.controlDock) {
+    const dr = dom.controlDock.getBoundingClientRect();
+    if (dr.height > 0) {
+      safeBottom = Math.min(safeBottom, Math.floor(dr.top - frameRect.top) - 18);
+    } else {
+      safeBottom = height - 88;
+    }
+  }
+  if (safeBottom - safeTop < 100) {
+    safeTop = 16;
+    safeBottom = Math.max(120, height - 16);
+  }
+
+  const railPad = isCompact ? 6 : 14;
+  const railReserve = isCompact
+    ? Math.min(118, Math.floor(width * 0.30))
+    : Math.min(256, Math.floor(width * 0.27));
+  const safeLeft = railPad + railReserve + 12;
+  const safeRight = width - railPad - railReserve - 12;
+  const safeW = Math.max(width * 0.24, safeRight - safeLeft);
+  const safeH = Math.max(100, safeBottom - safeTop);
+
+  // Compute orthonormal camera axes (right, up, forward-toward-camera) from current orbit angles
+  const { azimuth, elevation } = state.orbit;
+  const cosEl = Math.cos(elevation);
+  const sinEl = Math.sin(elevation);
+  const sinAz = Math.sin(azimuth);
+  const cosAz = Math.cos(azimuth);
+  const camForward = new THREE.Vector3(cosEl * sinAz, sinEl, cosEl * cosAz).normalize();
+  const worldUp = new THREE.Vector3(0, 1, 0);
+  const camRight = new THREE.Vector3().crossVectors(worldUp, camForward).normalize();
+  const camUp = new THREE.Vector3().crossVectors(camForward, camRight).normalize();
+
+  const fovRad = THREE.MathUtils.degToRad(camera?.fov || 42);
+  const tanHalfV = Math.tan(fovRad * 0.5);
+  const tanHalfH = tanHalfV * aspect;
+  const fracH = clamp((safeH / height) * 0.88, 0.35, 0.92);
+  const fracW = clamp((safeW / width) * 0.90, 0.22, 0.92);
+
+  // Measure all 8 corners of every active visible piece box to solve exact non-clipping perspective distance
+  const rel = new THREE.Vector3();
+  let reqDist = 5.5;
+  const pieceBoxes = bounds.pieceBoxes.length > 0 ? bounds.pieceBoxes : [bounds.box];
+  for (const pb of pieceBoxes) {
+    for (const x of [pb.min.x, pb.max.x]) {
+      for (const y of [pb.min.y, pb.max.y]) {
+        for (const z of [pb.min.z, pb.max.z]) {
+          rel.set(x - bounds.center.x, y - bounds.center.y, z - bounds.center.z);
+          const rx = Math.abs(rel.dot(camRight));
+          const ry = Math.abs(rel.dot(camUp));
+          const rz = rel.dot(camForward);
+          const dV = rz + ry / (tanHalfV * fracH);
+          const dH = rz + rx / (tanHalfH * fracW);
+          if (dV > reqDist) reqDist = dV;
+          if (dH > reqDist) reqDist = dH;
+        }
+      }
+    }
+  }
+
+  // Compensate vertical screen asymmetry between top hint and floating bottom dock
+  const safeMidY = (safeTop + safeBottom) * 0.5;
+  const centerShiftYNorm = (safeMidY - height * 0.5) / (height * 0.5);
+  const finalDist = clamp(reqDist * 1.04, 5.0, 140);
+  if (expandOnly && finalDist <= state.orbit.distance) {
+    return;
+  }
+  const targetOffsetY = centerShiftYNorm * finalDist * tanHalfV;
+
+  state.orbit.distance = finalDist;
+  state.orbit.target.copy(bounds.center).addScaledVector(camUp, targetOffsetY);
   updateCameraFromOrbit();
+}
+
+function resetCameraForScene(scene) {
+  if (!scene) return;
+  fitCameraToSafeViewport(true);
   renderFrame();
 }
 
@@ -2094,6 +2371,7 @@ function loadScene(scene) {
     dom.verificationStatus.classList.add('is-experimental');
   }
   dom.verificationStatusText.textContent = scene.verificationBadge || 'Verified primary source';
+  dom.verificationStatus.title = scene.verificationBadge || 'Verified primary source';
 
   // Configure clipping plane
   const planeSpec = scene.cutawayPlane || { normal: [0, 0, -1], constant: 0.15 };
@@ -2125,16 +2403,16 @@ function loadScene(scene) {
   for (const solid of scene.solids) {
     const group = groupById.get(solid.groupId) || { id: solid.groupId, label: solid.groupId, explodeOffset: [0, 0, 0] };
     const safeHex = isValidHexColor(solid.color) ? solid.color : '#38bdf8';
+    const pos = Array.isArray(solid.position) && solid.position.length === 3 ? solid.position : [0, 0, 0];
+    const px = Number(pos[0] || 0);
+    const py = Number(pos[1] || 0);
+    const pz = Number(pos[2] || 0);
+    const rot = Array.isArray(solid.rotationDeg) && solid.rotationDeg.length === 3 ? solid.rotationDeg : [0, 0, 0];
+    const rx = THREE.MathUtils.degToRad(Number(rot[0]) || 0);
+    const ry = THREE.MathUtils.degToRad(Number(rot[1]) || 0);
+    const rz = THREE.MathUtils.degToRad(Number(rot[2]) || 0);
 
     if (state.rendererMode === 'webgl' && modelRoot) {
-      const holder = new THREE.Group();
-      const rot = Array.isArray(solid.rotationDeg) && solid.rotationDeg.length === 3 ? solid.rotationDeg : [0, 0, 0];
-      holder.rotation.set(
-        THREE.MathUtils.degToRad(Number(rot[0]) || 0),
-        THREE.MathUtils.degToRad(Number(rot[1]) || 0),
-        THREE.MathUtils.degToRad(Number(rot[2]) || 0)
-      );
-
       const geometry = buildSolidGeometry(solid);
       const baseColor = new THREE.Color(safeHex);
       const opacity = clamp(Number(solid.opacity ?? 0.85), 0.12, 1.0);
@@ -2142,75 +2420,196 @@ function loadScene(scene) {
       const isClippable = Boolean(solid.clippable);
       const isUnverified = solid.evidenceTier === 'unverified';
       const baseEmissiveIntensity = solid.role === 'core' ? 0.24 : (solid.role === 'shell' ? 0.08 : 0.13);
+      const canSplitShell = solid.role === 'shell' && isClippable && (solid.kind === 'box' || solid.kind === 'ball');
 
-      const material = new THREE.MeshStandardMaterial({
-        color: baseColor,
-        roughness: solid.role === 'shell' ? 0.28 : 0.36,
-        metalness: solid.role === 'core' ? 0.24 : 0.14,
-        transparent: isTranslucent,
-        opacity,
-        depthWrite: !isTranslucent,
-        side: (isClippable || solid.kind === 'tube' || isTranslucent) ? THREE.DoubleSide : THREE.FrontSide,
-        emissive: baseColor.clone(),
-        emissiveIntensity: baseEmissiveIntensity,
-        clippingPlanes: (isClippable && state.cutawayEnabled) ? [clipPlane] : [],
-        clipShadows: isClippable,
-      });
-
-      const mesh = new THREE.Mesh(geometry, material);
-      mesh.userData.solidId = solid.id;
-      mesh.renderOrder = solid.role === 'core' ? 1 : (isTranslucent ? 3 : 2);
-      holder.add(mesh);
-
-      const edgeGeo = buildEdgeGeometry(solid, geometry);
       const baseEdgeColor = isUnverified
         ? new THREE.Color(UNVERIFIED_HEX)
         : baseColor.clone().lerp(new THREE.Color(0xffffff), 0.38);
-      const baseEdgeOpacity = isUnverified ? 0.92 : (solid.role === 'shell' ? 0.56 : 0.74);
+      const baseEdgeOpacity = isUnverified ? 0.94 : (solid.role === 'shell' ? 0.62 : 0.74);
 
-      const edgeMaterial = isUnverified
-        ? new THREE.LineDashedMaterial({
-            color: baseEdgeColor.clone(),
-            dashSize: 0.22,
-            gapSize: 0.14,
-            transparent: true,
-            opacity: baseEdgeOpacity,
-            clippingPlanes: (isClippable && state.cutawayEnabled) ? [clipPlane] : [],
-          })
-        : new THREE.LineBasicMaterial({
-            color: baseEdgeColor.clone(),
-            transparent: true,
-            opacity: baseEdgeOpacity,
-            clippingPlanes: (isClippable && state.cutawayEnabled) ? [clipPlane] : [],
-          });
-
-      const edgeLines = new THREE.LineSegments(edgeGeo, edgeMaterial);
-      if (isUnverified) {
-        edgeLines.computeLineDistances();
+      let splitResult = null;
+      if (canSplitShell) {
+        const worldCutNormal = clipPlane.normal.clone().negate().normalize();
+        const worldLevel = clipPlane.constant - worldCutNormal.dot(new THREE.Vector3(px, py, pz));
+        const invQuat = new THREE.Quaternion().setFromEuler(new THREE.Euler(rx, ry, rz)).invert();
+        const localCutNormal = worldCutNormal.clone().applyQuaternion(invQuat).normalize();
+        const candidate = cutInTwo(THREE, geometry, localCutNormal, worldLevel);
+        if (candidate.backGeo && candidate.frontGeo) {
+          splitResult = candidate;
+        } else {
+          if (candidate.backGeo) candidate.backGeo.dispose();
+          if (candidate.frontGeo) candidate.frontGeo.dispose();
+        }
       }
-      edgeLines.renderOrder = mesh.renderOrder + 1;
-      holder.add(edgeLines);
 
-      modelRoot.add(holder);
-      solidEntries.push({
-        solid,
-        group,
-        holder,
-        mesh,
-        material,
-        edgeLines,
-        edgeMaterial,
-        baseColor,
-        baseEdgeColor,
-        baseEdgeOpacity,
-        baseEmissiveIntensity,
-        worldPos: [...(solid.position || [0, 0, 0])],
-        screenBounds: null,
-      });
+      if (splitResult) {
+        const { backGeo, frontGeo } = splitResult;
+        geometry.dispose();
+
+        const material = new THREE.MeshStandardMaterial({
+          color: baseColor,
+          roughness: 0.28,
+          metalness: 0.14,
+          transparent: isTranslucent,
+          opacity,
+          depthWrite: !isTranslucent,
+          side: THREE.FrontSide,
+          emissive: baseColor.clone(),
+          emissiveIntensity: baseEmissiveIntensity,
+        });
+
+        const edgeMaterial = isUnverified
+          ? new THREE.LineDashedMaterial({
+              color: baseEdgeColor.clone(),
+              dashSize: 0.28,
+              gapSize: 0.18,
+              transparent: true,
+              opacity: baseEdgeOpacity,
+            })
+          : new THREE.LineBasicMaterial({
+              color: baseEdgeColor.clone(),
+              transparent: true,
+              opacity: baseEdgeOpacity,
+            });
+
+        const makeHalfGroup = (halfGeo) => {
+          const worldHolder = new THREE.Group();
+          worldHolder.position.set(px, py, pz);
+          const rotGroup = new THREE.Group();
+          rotGroup.rotation.set(rx, ry, rz);
+
+          const meshHalf = new THREE.Mesh(halfGeo, material);
+          meshHalf.userData.solidId = solid.id;
+          meshHalf.renderOrder = 3;
+          rotGroup.add(meshHalf);
+
+          const edgeHalfGeo = buildEdgeGeometry(solid, halfGeo, true);
+          const edgeHalfLines = new THREE.LineSegments(edgeHalfGeo, edgeMaterial);
+          if (isUnverified) edgeHalfLines.computeLineDistances();
+          edgeHalfLines.renderOrder = 4;
+          rotGroup.add(edgeHalfLines);
+
+          worldHolder.add(rotGroup);
+          modelRoot.add(worldHolder);
+          worldHolder.updateMatrixWorld(true);
+          return { worldHolder, meshHalf, edgeHalfLines };
+        };
+
+        const back = makeHalfGroup(backGeo);
+        const front = makeHalfGroup(frontGeo);
+        front.worldHolder.visible = !state.cutawayEnabled;
+
+        const backBaseBox = new THREE.Box3().setFromObject(back.meshHalf);
+        const frontBaseBox = new THREE.Box3().setFromObject(front.meshHalf);
+        const baseBox = backBaseBox.clone().union(frontBaseBox);
+
+        solidEntries.push({
+          solid,
+          group,
+          isSplitShell: true,
+          holder: back.worldHolder,
+          backHolder: back.worldHolder,
+          frontHolder: front.worldHolder,
+          mesh: back.meshHalf,
+          meshBack: back.meshHalf,
+          meshFront: front.meshHalf,
+          material,
+          edgeLines: back.edgeHalfLines,
+          edgeLinesFront: front.edgeHalfLines,
+          edgeMaterial,
+          baseColor,
+          baseEdgeColor,
+          baseEdgeOpacity,
+          baseEmissiveIntensity,
+          baseBox,
+          backBaseBox,
+          frontBaseBox,
+          worldPos: [px, py, pz],
+          screenBounds: null,
+        });
+      } else {
+        const holder = new THREE.Group();
+        holder.position.set(px, py, pz);
+        holder.rotation.set(rx, ry, rz);
+
+        const material = new THREE.MeshStandardMaterial({
+          color: baseColor,
+          roughness: solid.role === 'shell' ? 0.28 : 0.36,
+          metalness: solid.role === 'core' ? 0.24 : 0.14,
+          transparent: isTranslucent,
+          opacity,
+          depthWrite: !isTranslucent,
+          side: (isClippable || solid.kind === 'tube' || isTranslucent) ? THREE.DoubleSide : THREE.FrontSide,
+          emissive: baseColor.clone(),
+          emissiveIntensity: baseEmissiveIntensity,
+          clippingPlanes: (isClippable && state.cutawayEnabled) ? [clipPlane] : [],
+          clipShadows: isClippable,
+        });
+
+        const mesh = new THREE.Mesh(geometry, material);
+        mesh.userData.solidId = solid.id;
+        mesh.renderOrder = solid.role === 'core' ? 1 : (isTranslucent ? 3 : 2);
+        holder.add(mesh);
+
+        const edgeGeo = buildEdgeGeometry(solid, geometry, false);
+        const edgeMaterial = isUnverified
+          ? new THREE.LineDashedMaterial({
+              color: baseEdgeColor.clone(),
+              dashSize: 0.28,
+              gapSize: 0.18,
+              transparent: true,
+              opacity: baseEdgeOpacity,
+              clippingPlanes: (isClippable && state.cutawayEnabled) ? [clipPlane] : [],
+            })
+          : new THREE.LineBasicMaterial({
+              color: baseEdgeColor.clone(),
+              transparent: true,
+              opacity: baseEdgeOpacity,
+              clippingPlanes: (isClippable && state.cutawayEnabled) ? [clipPlane] : [],
+            });
+
+        const edgeLines = new THREE.LineSegments(edgeGeo, edgeMaterial);
+        if (isUnverified) {
+          edgeLines.computeLineDistances();
+        }
+        edgeLines.renderOrder = mesh.renderOrder + 1;
+        holder.add(edgeLines);
+
+        modelRoot.add(holder);
+        holder.updateMatrixWorld(true);
+        const baseBox = new THREE.Box3().setFromObject(mesh);
+
+        solidEntries.push({
+          solid,
+          group,
+          isSplitShell: false,
+          holder,
+          mesh,
+          material,
+          edgeLines,
+          edgeMaterial,
+          baseColor,
+          baseEdgeColor,
+          baseEdgeOpacity,
+          baseEmissiveIntensity,
+          baseBox,
+          worldPos: [px, py, pz],
+          screenBounds: null,
+        });
+      }
     } else {
+      const geo = buildSolidGeometry(solid);
+      const tmp = new THREE.Mesh(geo);
+      tmp.position.set(px, py, pz);
+      tmp.rotation.set(rx, ry, rz);
+      tmp.updateMatrixWorld(true);
+      const baseBox = new THREE.Box3().setFromObject(tmp);
+      geo.dispose();
+
       solidEntries.push({
         solid,
         group,
+        isSplitShell: false,
         holder: null,
         mesh: null,
         material: null,
@@ -2220,26 +2619,43 @@ function loadScene(scene) {
         baseEdgeColor: new THREE.Color(solid.evidenceTier === 'unverified' ? UNVERIFIED_HEX : safeHex),
         baseEdgeOpacity: 0.85,
         baseEmissiveIntensity: 0.15,
-        worldPos: [...(solid.position || [0, 0, 0])],
+        baseBox,
+        worldPos: [px, py, pz],
         screenBounds: null,
       });
     }
   }
 
+  // Run deterministic 4-pass stage explosion solver from exact assembled t = 0 Box3 bounds
+  computeExplodePlan(THREE, solidEntries, scene);
+
+  // Sort translucent shells strictly by enclosure depth (inner shells draw before outer glass shells)
   if (state.rendererMode === 'webgl') {
+    for (const entry of solidEntries) {
+      if (entry.solid.role === 'shell') {
+        const order = entry.enclosureDepth === 0 ? 5 : 3;
+        if (entry.meshBack) entry.meshBack.renderOrder = order;
+        if (entry.meshFront) entry.meshFront.renderOrder = order;
+        if (entry.mesh && !entry.isSplitShell) entry.mesh.renderOrder = order;
+        if (entry.edgeLines) entry.edgeLines.renderOrder = order + 1;
+        if (entry.edgeLinesFront) entry.edgeLinesFront.renderOrder = order + 1;
+      }
+    }
     buildSceneHelpers(scene);
   }
 
   buildLayerStrip(scene);
   buildCalloutNodes(scene);
-  updateExplodePositions();
-  resetCameraForScene(scene);
-  applyCutawayClipping();
+  state.holdView = false;
+  updateExplodePositions({ render: false });
+  applyCutawayClipping({ render: false });
+  fitCameraToSafeViewport(true);
 
   const initialId = chooseInitialSolid(scene);
   if (initialId) {
-    selectSolid(initialId);
+    selectSolid(initialId, { render: false });
   }
+  renderFrame();
 }
 
 function projectPoint2D(wx, wy, wz, width, height) {
@@ -2427,7 +2843,7 @@ function pickSolidAtClientPoint(clientX, clientY) {
   if (state.rendererMode === 'webgl' && camera) {
     const ndcX = ((clientX - rect.left) / rect.width) * 2 - 1;
     const ndcY = -((clientY - rect.top) / rect.height) * 2 + 1;
-    const meshes = solidEntries.map((entry) => entry.mesh).filter(Boolean);
+    const meshes = getAllPickableMeshes();
     const entryById = new Map(solidEntries.map((e) => [e.solid.id, e]));
     const pick = resolvePickWinnerAtNdc(ndcX, ndcY, meshes, entryById);
     if (pick?.winnerId) {
@@ -2484,7 +2900,11 @@ function bindCanvasPointerEvents(canvasEl) {
 
     state.orbit.azimuth -= dx * 0.008;
     state.orbit.elevation = clamp(state.orbit.elevation + dy * 0.007, -1.35, 1.35);
-    updateCameraFromOrbit();
+    if (!state.userZoomed && !state.holdView && state.scene) {
+      fitCameraToSafeViewport(false);
+    } else {
+      updateCameraFromOrbit();
+    }
     scheduleRender();
   });
 
@@ -2507,8 +2927,9 @@ function bindCanvasPointerEvents(canvasEl) {
 
   canvasEl.addEventListener('wheel', (event) => {
     event.preventDefault();
+    state.userZoomed = true;
     const factor = event.deltaY > 0 ? 1.08 : 0.92;
-    state.orbit.distance = clamp(state.orbit.distance * factor, 4.5, 38);
+    state.orbit.distance = clamp(state.orbit.distance * factor, 4.5, 140);
     updateCameraFromOrbit();
     scheduleRender();
   }, { passive: false });
@@ -2589,6 +3010,13 @@ async function fetchPresetScene(presetId) {
 }
 
 async function handlePresetSwitch(presetId) {
+  if (activeSubmitController) {
+    activeSubmitController.abort();
+    activeSubmitController = null;
+    state.isSubmitting = false;
+    dom.inspectBtn.removeAttribute('aria-disabled');
+    dom.inspectBtn.textContent = 'Inspect';
+  }
   const token = ++loadRequestToken;
   syncPresetButtonsUI(presetId);
   showBanner('');
@@ -2611,7 +3039,7 @@ async function handleTargetSubmit(event) {
 
   const target = dom.targetInput.value.trim();
   if (!target) {
-    showBanner('Enter a public GitHub or docs HTTPS URL, NVDA, or TP53 to inspect.', 'warning');
+    showBanner('Enter a public GitHub or docs HTTPS URL, protein (BRCA1, protein:EGFR), or NVDA to inspect.', 'warning');
     dom.targetInput.focus();
     return;
   }
@@ -2627,6 +3055,12 @@ async function handleTargetSubmit(event) {
     dom.targetInput.focus();
     return;
   }
+
+  if (activeSubmitController) {
+    activeSubmitController.abort();
+  }
+  const controller = new AbortController();
+  activeSubmitController = controller;
 
   const token = ++loadRequestToken;
   state.isSubmitting = true;
@@ -2647,6 +3081,7 @@ async function handleTargetSubmit(event) {
       method: 'POST',
       headers,
       body: JSON.stringify({ target }),
+      signal: controller.signal,
     });
 
     let payload = null;
@@ -2660,8 +3095,9 @@ async function handleTargetSubmit(event) {
 
     if (!response.ok) {
       const errorMsg = payload?.error || `Request failed with status ${response.status}.`;
+      const detailMsg = payload?.detail ? ` (${payload.detail})` : '';
       const hintMsg = payload?.hint ? ` ${payload.hint}` : '';
-      showBanner(`${errorMsg}${hintMsg}`, response.status === 422 ? 'warning' : 'error');
+      showBanner(`${errorMsg}${detailMsg}${hintMsg}`, response.status === 422 ? 'warning' : 'error');
       return;
     }
 
@@ -2676,15 +3112,20 @@ async function handleTargetSubmit(event) {
     showBanner('');
     loadScene(scene);
   } catch (err) {
-    if (token !== loadRequestToken) return;
+    if (token !== loadRequestToken || err?.name === 'AbortError') return;
     showBanner(
       err instanceof Error ? `Network error: ${err.message}` : 'Network error while inspecting target.',
       'error'
     );
   } finally {
-    state.isSubmitting = false;
-    dom.inspectBtn.removeAttribute('aria-disabled');
-    dom.inspectBtn.textContent = 'Inspect';
+    if (activeSubmitController === controller) {
+      activeSubmitController = null;
+    }
+    if (token === loadRequestToken) {
+      state.isSubmitting = false;
+      dom.inspectBtn.removeAttribute('aria-disabled');
+      dom.inspectBtn.textContent = 'Inspect';
+    }
   }
 }
 
@@ -2702,13 +3143,33 @@ function wireControls() {
   // Target inspection form
   dom.targetForm.addEventListener('submit', handleTargetSubmit);
 
-  // Explode slider
-  function onSliderInput() {
-    state.explodePct = syncExplodeSliderUI(dom.explodeSlider.value);
-    updateExplodePositions();
+  // Explode slider with holdView camera freeze while scrubbing (settles cleanly on release)
+  dom.explodeSlider.addEventListener('pointerdown', () => {
+    state.holdView = true;
+  });
+
+  function settleSliderCamera() {
+    if (!state.holdView) return;
+    state.holdView = false;
+    fitCameraToSafeViewport(false);
+    renderFrame();
   }
-  dom.explodeSlider.addEventListener('input', onSliderInput);
-  dom.explodeSlider.addEventListener('change', onSliderInput);
+  window.addEventListener('pointerup', settleSliderCamera);
+  window.addEventListener('pointercancel', settleSliderCamera);
+
+  dom.explodeSlider.addEventListener('input', () => {
+    state.explodePct = syncExplodeSliderUI(dom.explodeSlider.value);
+    updateExplodePositions({ render: false });
+    scheduleRender();
+  });
+
+  dom.explodeSlider.addEventListener('change', () => {
+    state.explodePct = syncExplodeSliderUI(dom.explodeSlider.value);
+    state.holdView = false;
+    updateExplodePositions({ render: false });
+    fitCameraToSafeViewport(false);
+    renderFrame();
+  });
 
   // Cutaway Plane toggle
   dom.cutawayToggle.addEventListener('click', () => {
@@ -2736,24 +3197,38 @@ function wireControls() {
   dom.firecrawlKeyInput.addEventListener('input', () => {
     sessionFirecrawlKey = dom.firecrawlKeyInput.value.trim();
     dom.keyStatus.textContent = sessionFirecrawlKey
-      ? 'Session key active (in memory only, sent via X-Firecrawl-Key).'
-      : 'Keyless mode active (0 credits for public URLs).';
+      ? 'Session fallback key active (in memory only; keyless 0-credit scrape still runs first).'
+      : 'Keyless mode active (0 credits for public URLs & UniProt proteins).';
   });
 
   dom.clearKeyBtn.addEventListener('click', () => {
     sessionFirecrawlKey = '';
     dom.firecrawlKeyInput.value = '';
-    dom.keyStatus.textContent = 'Keyless mode active (0 credits for public URLs).';
+    dom.keyStatus.textContent = 'Keyless mode active (0 credits for public URLs & UniProt proteins).';
   });
 
   // Responsive viewport resize handling
   if (typeof ResizeObserver === 'function') {
     const observer = new ResizeObserver(() => {
+      pillMetricsById = new Map();
+      cachedPillMaxWidth = 0;
       resizeViewport();
+      if (state.scene && !state.holdView) {
+        fitCameraToSafeViewport(false);
+        renderFrame();
+      }
     });
     observer.observe(dom.viewportWrap);
   }
-  window.addEventListener('resize', resizeViewport);
+  window.addEventListener('resize', () => {
+    pillMetricsById = new Map();
+    cachedPillMaxWidth = 0;
+    resizeViewport();
+    if (state.scene && !state.holdView) {
+      fitCameraToSafeViewport(false);
+      renderFrame();
+    }
+  });
 }
 
 // Deterministic Playwright verification state hook
@@ -2763,14 +3238,66 @@ Object.defineProperty(window, '__OPENCUTAWAY_STATE__', {
   get() {
     const solidWorldPositions = {};
     for (const entry of solidEntries) {
-      const x = entry.holder ? entry.holder.position.x : entry.worldPos[0];
-      const y = entry.holder ? entry.holder.position.y : entry.worldPos[1];
-      const z = entry.holder ? entry.holder.position.z : entry.worldPos[2];
+      const [x, y, z] = entry.worldPos || [0, 0, 0];
       solidWorldPositions[entry.solid.id] = [
         Number(x.toFixed(4)),
         Number(y.toFixed(4)),
         Number(z.toFixed(4)),
       ];
+    }
+    const overlapReport = solidEntries.length > 0
+      ? measureActiveOverlaps(THREE, solidEntries, state.cutawayEnabled)
+      : { count: 0, pairs: [] };
+    let sceneViewportBounds = null;
+    if (activeCanvas && solidEntries.length > 0) {
+      const rect = activeCanvas.getBoundingClientRect();
+      const w = rect.width || activeCanvas.clientWidth || 0;
+      const h = rect.height || activeCanvas.clientHeight || 0;
+      if (w > 0 && h > 0) {
+        const pieceBoxes = getActivePieceBoxes();
+        let minX = Infinity;
+        let maxX = -Infinity;
+        let minY = Infinity;
+        let maxY = -Infinity;
+        const corner = new THREE.Vector3();
+        for (const pb of pieceBoxes) {
+          for (const cx of [pb.min.x, pb.max.x]) {
+            for (const cy of [pb.min.y, pb.max.y]) {
+              for (const cz of [pb.min.z, pb.max.z]) {
+                let sx = NaN;
+                let sy = NaN;
+                if (state.rendererMode === 'webgl' && camera) {
+                  corner.set(cx, cy, cz).project(camera);
+                  if (Number.isFinite(corner.x) && Number.isFinite(corner.y)) {
+                    sx = (corner.x * 0.5 + 0.5) * w;
+                    sy = (-corner.y * 0.5 + 0.5) * h;
+                  }
+                } else {
+                  const p = projectPoint2D(cx, cy, cz, w, h);
+                  sx = p.x;
+                  sy = p.y;
+                }
+                if (Number.isFinite(sx) && Number.isFinite(sy)) {
+                  if (sx < minX) minX = sx;
+                  if (sx > maxX) maxX = sx;
+                  if (sy < minY) minY = sy;
+                  if (sy > maxY) maxY = sy;
+                }
+              }
+            }
+          }
+        }
+        if (Number.isFinite(minX)) {
+          sceneViewportBounds = {
+            minX: Number(minX.toFixed(1)),
+            maxX: Number(maxX.toFixed(1)),
+            minY: Number(minY.toFixed(1)),
+            maxY: Number(maxY.toFixed(1)),
+            width: Number(w.toFixed(1)),
+            height: Number(h.toFixed(1)),
+          };
+        }
+      }
     }
     return {
       sceneId: state.scene ? state.scene.id : null,
@@ -2783,6 +3310,11 @@ Object.defineProperty(window, '__OPENCUTAWAY_STATE__', {
       visibleCalloutCount: visibleCalloutIds.length,
       visibleCalloutIds: [...visibleCalloutIds],
       rendererMode: state.rendererMode,
+      holdView: state.holdView,
+      orbitDistance: Number(state.orbit.distance.toFixed(3)),
+      explodedOverlapCount: overlapReport.count,
+      explodedOverlaps: overlapReport.pairs,
+      sceneViewportBounds,
       solidWorldPositions,
     };
   },

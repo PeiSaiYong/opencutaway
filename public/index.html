@@ -24,14 +24,14 @@
 
     <div class="header-center">
       <form id="target-form" class="target-form" novalidate>
-        <label for="target-input" class="visually-hidden">Target GitHub URL, docs URL, ticker, or protein symbol</label>
+        <label for="target-input" class="visually-hidden">Target GitHub URL, docs URL, protein symbol, or ticker</label>
         <input
           id="target-input"
           name="target"
           type="text"
           autocomplete="off"
           spellcheck="false"
-          placeholder="Paste GitHub/docs URL, NVDA, or TP53..."
+          placeholder="Paste GitHub/docs https:// URL, BRCA1, protein:EGFR, or NVDA..."
         >
         <button id="inspect-btn" type="submit" class="btn-inspect">Inspect</button>
       </form>
@@ -48,9 +48,15 @@
         <span class="status-dot" aria-hidden="true"></span>
         <span id="verification-status-text">Loading verified scene...</span>
       </span>
-      <a class="aerostage-cta" href="https://stage.aero-lab.ai/draw" target="_blank" rel="noopener noreferrer">Open in AeroStage -></a>
+      <a class="aerostage-cta" href="https://stage.aero-lab.ai/draw" target="_blank" rel="noopener noreferrer">AeroStage -></a>
     </div>
   </header>
+
+  <div id="hero-hook" class="hero-hook-bar">
+    <p class="hero-hook-text">
+      Paste any link to X-ray how it works in 3D - every part is backed by a real source quote, or it refuses to render.
+    </p>
+  </div>
 
   <div id="status-banner" class="status-banner" role="status" aria-live="polite" hidden></div>
 
@@ -92,6 +98,7 @@
         <div class="control-dock">
           <div class="dock-slider-group">
             <label for="explode-slider" class="dock-label">Explode Layers</label>
+            <span class="slider-end-label" aria-hidden="true">Together</span>
             <input
               id="explode-slider"
               class="explode-slider"
@@ -99,10 +106,11 @@
               min="0"
               max="100"
               step="1"
-              value="72"
-              aria-valuetext="72%"
+              value="100"
+              aria-valuetext="100% Apart"
             >
-            <output id="explode-readout" class="dock-readout" for="explode-slider">72%</output>
+            <span class="slider-end-label" aria-hidden="true">Apart</span>
+            <output id="explode-readout" class="dock-readout" for="explode-slider">100%</output>
           </div>
 
           <div class="dock-actions">
@@ -170,11 +178,11 @@
         </div>
 
         <details id="api-key-drawer" class="api-key-drawer">
-          <summary>Use Your Own Firecrawl API Key (Optional)</summary>
+          <summary>Optional Firecrawl API Key (Rate-Limit Fallback)</summary>
           <div class="api-key-body">
             <label for="firecrawl-key-input" class="key-label">Firecrawl API Key</label>
             <p id="firecrawl-key-hint" class="key-hint">
-              Held only in JavaScript memory for this tab and sent as X-Firecrawl-Key on Inspect requests. Never written to localStorage.
+              Public URLs and UniProt proteins run keyless for 0 credits. Held only in tab memory as X-Firecrawl-Key fallback if your IP hits keyless /v2/scrape rate limits. Never written to localStorage.
             </p>
             <div class="key-input-row">
               <input
@@ -187,7 +195,7 @@
               >
               <button type="button" id="clear-key-btn" class="btn-subtle">Clear</button>
             </div>
-            <p id="key-status" class="key-status">Keyless mode active (0 credits for public URLs).</p>
+            <p id="key-status" class="key-status">Keyless mode active (0 credits for public URLs &amp; UniProt proteins).</p>
           </div>
         </details>
       </div>

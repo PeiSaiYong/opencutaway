@@ -52,10 +52,9 @@ Every generated JSON payload MUST pass `validateCutawayScene` (`src/schema.mjs`)
 
 ## 3D Cutaway & Explode Craft Guidelines
 
-- Set `cutawayPlane` to `{ "normal": [0, 0, -1], "constant": 0.15 }` so `Cutaway Plane: ON` slices away the front half (`z > 0.15`) of `clippable: true` outer shells (`opacity: 0.24..0.36`) while keeping nested `clippable: false` cores fully intact inside.
-- Assign vertical or radial `group.explodeOffset` vectors so `Explode Layers` (`0%` to `100%`) cleanly separates layers without clipping out of the camera frustum (`camera.distance` typically `13.5..15.0`).
-- Assign `localExplodeOffset` to inner cores so they glide forward out of their enclosing shell past `35%` explode (`worldPos = position + group.explodeOffset * t + localExplodeOffset * max(0, (t - 0.35) / 0.65)`).
-- Keep assembled (`0%`) geometries collision-free: verify inner core bounds stay strictly inside their enclosing outer shell.
+- Author every scene **truly assembled at `0%` ("Together")**: stack layers with flush hairline seams (`0.04-0.05` gap) and seat inner cores cleanly inside enclosing `clippable: true` shells with zero sibling intersections.
+- The 3D stage (`public/explode-solver.mjs`) automatically slices `clippable: true` outer `box` and `ball` shells via closed-cap `cutInTwo` and computes zero-overlap `100%` ("Apart") displacements from exact rotated `Box3` bounds (`setApart` axial tier spacing, retracted back-shells, forward `+Z` core extraction, radial organelle spread, and pairwise AABB clearance).
+- Always keep `localExplodeOffset` forward (`+Z`) rather than alternating `-Z`, so cores pull cleanly out of their open cutaway shell into unobstructed view.
 
 ## CLI & Local Validation Workflow
 

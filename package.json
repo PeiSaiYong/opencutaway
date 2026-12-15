@@ -1,9 +1,21 @@
 {
   "name": "opencutaway",
-  "version": "0.1.0",
-  "description": "Zero-hallucination 3D exploded cutaways for GitHub repos, public companies, and biomedical proteins powered by Firecrawl and Alexandria.",
+  "version": "0.2.0",
+  "description": "Paste any link to X-ray how it works in 3D - every part is backed by a real source quote, or it refuses to render.",
   "license": "MIT",
   "type": "module",
+  "homepage": "https://github.com/PeiSaiYong/opencutaway",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/PeiSaiYong/opencutaway.git"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "public/",
+    "SKILL.md",
+    "README.md"
+  ],
   "bin": {
     "opencutaway": "./bin/opencutaway.mjs"
   },
