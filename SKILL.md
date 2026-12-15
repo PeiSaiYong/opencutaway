@@ -72,7 +72,7 @@ npx --yes github:PeiSaiYong/opencutaway --preset nvda --json
 npx --yes github:PeiSaiYong/opencutaway --preset tp53 --json
 
 # Launch the interactive Three.js 3D CAD Studio locally
-git clone --depth 1 https://github.com/PeiSaiYong/opencutaway.git /tmp/opencutaway && npm --prefix /tmp/opencutaway start
+([ -d /tmp/opencutaway/.git ] || git clone --depth 1 https://github.com/PeiSaiYong/opencutaway.git /tmp/opencutaway) && npm --prefix /tmp/opencutaway start
 ```
 
 Always validate any custom scene JSON against `src/schema.mjs` before publishing or sharing with your team.
