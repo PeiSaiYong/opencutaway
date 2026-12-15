@@ -58,18 +58,21 @@ Every generated JSON payload MUST pass `validateCutawayScene` (`src/schema.mjs`)
 
 ## CLI & Local Validation Workflow
 
-Run OpenCutaway from any terminal with zero API key setup for public repos and docs:
+Run OpenCutaway from any terminal with zero API key setup for public repos, docs, and human proteins directly via GitHub:
 
 ```bash
 # Generate a receipt-pinned CutawayScene JSON from a live repository (keyless, 0 credits)
-npx opencutaway https://github.com/firecrawl/firecrawl --json
+npx --yes github:PeiSaiYong/opencutaway https://github.com/firecrawl/firecrawl --json
+
+# Compile any human protein live from UniProtKB/Swiss-Prot (0 credits, 0 API keys)
+npx --yes github:PeiSaiYong/opencutaway protein:EGFR --json
 
 # Inspect one of the bundled verified presets
-npx opencutaway --preset nvda --json
-npx opencutaway --preset tp53 --json
+npx --yes github:PeiSaiYong/opencutaway --preset nvda --json
+npx --yes github:PeiSaiYong/opencutaway --preset tp53 --json
 
 # Launch the interactive Three.js 3D CAD Studio locally
-npm start
+git clone --depth 1 https://github.com/PeiSaiYong/opencutaway.git /tmp/opencutaway && npm --prefix /tmp/opencutaway start
 ```
 
 Always validate any custom scene JSON against `src/schema.mjs` before publishing or sharing with your team.

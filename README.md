@@ -13,18 +13,18 @@ No signup, no API key, and zero npm dependencies required (Node.js 20+):
 
 ```bash
 # Scrape and compile any public GitHub repo or docs URL into a receipt-pinned cutaway (0 credits)
-npx opencutaway https://github.com/firecrawl/firecrawl
+npx --yes github:PeiSaiYong/opencutaway https://github.com/firecrawl/firecrawl
 
 # Compile any human protein live from UniProtKB/Swiss-Prot (0 credits, 0 API keys)
-npx opencutaway BRCA1
-npx opencutaway protein:EGFR --json
+npx --yes github:PeiSaiYong/opencutaway BRCA1
+npx --yes github:PeiSaiYong/opencutaway protein:EGFR --json
 
 # Inspect bundled Alexandria & UniProt showcase presets
-npx opencutaway --preset nvda
-npx opencutaway --preset tp53 --out ./tp53-scene.json
+npx --yes github:PeiSaiYong/opencutaway --preset nvda
+npx --yes github:PeiSaiYong/opencutaway --preset tp53 --out ./tp53-scene.json
 
 # Compile structured Fiscal.ai company segment JSON captured via the Agent Skill
-npx opencutaway --fiscal-json ./company-segments.json --json
+npx --yes github:PeiSaiYong/opencutaway --fiscal-json ./company-segments.json --json
 ```
 
 Run the interactive 3D CAD Studio locally:
