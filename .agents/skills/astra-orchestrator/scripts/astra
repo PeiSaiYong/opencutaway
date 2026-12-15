@@ -1,0 +1,4053 @@
+#!/usr/bin/env python3
+"""AXI wrapper for orchestrating OpenAI Codex CLI from Antigravity / Claude Code."""
+
+from contextlib import contextmanager
+import datetime
+import glob
+import json
+import math
+import os
+import pathlib
+import queue
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+import uuid
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None
+
+sys.dont_write_bytecode = True
+
+try:
+    import tomllib
+except ImportError:  # pragma: no cover - Python < 3.11 fallback
+    tomllib = None
+
+
+def normalize_effort(effort: str) -> str:
+    return "ultra" if effort == "ultracode" else effort
+
+
+DEFAULT_MODEL = os.environ.get("ASTRA_MODEL", "inherit").strip() or "inherit"
+FALLBACK_MODEL = os.environ.get("ASTRA_FALLBACK_MODEL", "").strip()
+TIER_CACHE_TTL_SECONDS = 6 * 3600
+AUTO_UPDATE_TTL_SECONDS = 12 * 3600
+DEFAULT_EFFORT = normalize_effort(os.environ.get("ASTRA_EFFORT", "xhigh"))
+DEFAULT_SPEED = os.environ.get("ASTRA_SPEED", "fast").strip().lower() or "fast"
+DEFAULT_MAX_ROUNDS = 2
+DEFAULT_REVIEW_SOFT_ALARM_SECONDS = 120.0
+DEFAULT_REVIEW_TIMEOUT_SECONDS = 180.0
+DEFAULT_REVIEW_MAX_CMDS = 10
+DEFAULT_REVIEW_MAX_TOKENS = 750_000
+DEFAULT_REVIEW_CAP = 2
+DEFAULT_REVIEW_WINDOW_MINUTES = 60.0
+VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "ultracode", "persistent")
+EFFORT_SLUG_RE = re.compile(r"^[a-z][a-z0-9_-]{1,23}$")
+VALID_SPEEDS = ("fast", "inherit")
+VALID_SANDBOXES = ("workspace-write", "read-only")
+TRUNCATE_CHARS = 16000
+SHELL_TOOL_NAMES = frozenset({
+    "exec",
+    "exec_command",
+    "shell",
+    "shell_command",
+    "bash",
+    "run_shell_command",
+    "local_shell",
+    "container.exec",
+})
+REQUIRE_ESCALATED_RE = re.compile(
+    r"""["']?sandbox_permissions["']?\s*[:=]\s*["']require_escalated["']""",
+    re.IGNORECASE,
+)
+
+
+def env_positive_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        return val if math.isfinite(val) and val > 0 else default
+    except ValueError:
+        return default
+
+
+def env_positive_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
+def validate_timeout_arg(raw: str, flag: str, help_text: str) -> float:
+    try:
+        val = float(raw)
+    except ValueError:
+        fail_usage(f"invalid {flag} '{raw}' (expected positive number of seconds)", help_text)
+        raise
+    if not math.isfinite(val) or val <= 0:
+        fail_usage(f"invalid {flag} '{raw}' (must be > 0 seconds)", help_text)
+    return val
+
+ORCHESTRATION_CONTRACT = """
+[ORCHESTRATOR CONTRACT]
+You are a specialist working for a lead engineer. Verify current behavior before editing.
+Keep diffs minimal and strictly in scope. Never make drive-by refactors. List unrelated defects separately and leave unrelated files untouched.
+Never touch cloud deployments or external credentials. Never quote secrets, `.env` or `/private` content.
+Never invent or add external CLI flags, config keys, or API fields without verifying them against local `--help`, schema, or installed package source first; list anything unverifiable locally under `Not verified`.
+Never overfit regexes, prompts, or logic to specific example nouns from tests when a general domain rule is required.
+For live browser, UI, or visual checks, use your `mcp__playwright` (vision + devtools, screenshots in `/tmp/playwright-mcp`) or `mcp__computer_use` MCP tools - which run outside the macOS Seatbelt sandbox - never launch raw Playwright/Chromium/WebKit binaries inside sandboxed shell commands (where macOS Seatbelt blocks Mach port rendezvous and crashes the browser).
+
+Begin your final reply with exactly one of these statuses.
+- `NEEDS_INPUT:` STOP before coding if the brief or approach is flawed or a human choice is required. Explain why and ask concise questions. Defend your reasoning if it still holds after a reply.
+- `NEEDS_CONTEXT:` STOP and name the missing repository context or permissions the lead can supply.
+- `BLOCKED:` STOP if you cannot deliver the full outcome as specified. Report the exact error or constraint. Never substitute an easier problem.
+- `DONE:` Only after completing the full scope. Review your diff or output as a senior expert, rank issues by impact, fix the top ones in scope and verify locally. Report what changed, `Verified` (checks and results) and `Not verified` (gaps).
+""".strip()
+
+PERSISTENT_CONTRACT = """
+[PERSISTENT MODE]
+Require a measurable `DONE WHEN` target and an explicit hour cap before starting. If either is missing, STOP with `NEEDS_INPUT:`.
+Try at least 2 distinct approaches unless you reach the target or cap sooner. Log scores and rejected attempts in `PROGRESS.md`.
+Stop as soon as the target is met. If the cap comes first, report `BLOCKED:` with the best score and remaining gap. Never substitute a smaller outcome.
+""".strip()
+
+
+def collapse_home(path_str: str) -> str:
+    home = str(pathlib.Path.home())
+    if path_str == home:
+        return "~"
+    if path_str.startswith(home + os.sep):
+        return "~" + path_str[len(home):]
+    return path_str
+
+
+def find_codex() -> str | None:
+    found = shutil.which("codex")
+    if found:
+        return found
+    for candidate in (
+        pathlib.Path.home() / ".local" / "bin" / "codex",
+        pathlib.Path("/opt/homebrew/bin/codex"),
+        pathlib.Path("/usr/local/bin/codex"),
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def state_cache_dir() -> pathlib.Path:
+    d = pathlib.Path.home() / ".codex" / "tmp" / "astra-orchestrator"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def auth_file_mtime() -> float:
+    auth_p = pathlib.Path.home() / ".codex" / "auth.json"
+    try:
+        return round(auth_p.stat().st_mtime, 3) if auth_p.is_file() else 0.0
+    except OSError:
+        return 0.0
+
+
+def read_configured_codex_model() -> str:
+    """Return top-level model from ~/.codex/config.toml if set, else 'codex-default'."""
+    cfg_p = pathlib.Path.home() / ".codex" / "config.toml"
+    if not cfg_p.is_file():
+        return "codex-default"
+    try:
+        raw = cfg_p.read_text(encoding="utf-8", errors="replace")
+        if tomllib is not None:
+            data = tomllib.loads(raw)
+            mdl = data.get("model")
+            if isinstance(mdl, str) and mdl.strip():
+                return mdl.strip()
+        else:
+            for line in raw.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("["):
+                    break
+                m = re.match(r'^model\s*=\s*["\']([^"\']+)["\']', stripped)
+                if m:
+                    return m.group(1).strip()
+    except Exception:
+        pass
+    return "codex-default"
+
+
+def is_inherit_model(model: str | None) -> bool:
+    return not model or model.strip().lower() == "inherit"
+
+
+def resolve_cached_default_model(requested_model: str, explicit_model: bool) -> tuple[str, str]:
+    """Return (effective_model, note). Inherits Codex CLI default unless overridden."""
+    if is_inherit_model(requested_model):
+        return "inherit", f"inherits Codex default ({read_configured_codex_model()})"
+    if explicit_model or requested_model != DEFAULT_MODEL:
+        return requested_model, ""
+    cache_file = state_cache_dir() / "tier_model.json"
+    if not cache_file.is_file():
+        return requested_model, ""
+    try:
+        data = json.loads(cache_file.read_text(encoding="utf-8"))
+        if (
+            data.get("auth_mtime") == auth_file_mtime()
+            and time.time() - float(data.get("ts", 0)) < TIER_CACHE_TTL_SECONDS
+            and data.get("requested_model") == requested_model
+            and data.get("resolved_model")
+        ):
+            resolved = str(data["resolved_model"])
+            return resolved, f"auto-fallback from {requested_model} (ChatGPT tier cache, rechecks every 6h)"
+    except (OSError, ValueError, json.JSONDecodeError):
+        pass
+    return requested_model, ""
+
+
+def record_tier_fallback(requested_model: str, resolved_model: str) -> None:
+    cache_file = state_cache_dir() / "tier_model.json"
+    payload = {
+        "auth_mtime": auth_file_mtime(),
+        "ts": time.time(),
+        "requested_model": requested_model,
+        "resolved_model": resolved_model,
+    }
+    cache_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def next_fallback_effort(effort: str) -> str | None:
+    if effort == "persistent":
+        return "ultra"
+    if effort in ("ultra", "max"):
+        return "xhigh"
+    if effort == "xhigh":
+        return "high"
+    return None
+
+
+def is_unsupported_effort_error(final_msg: str, stdout_str: str, stderr_str: str, effort: str) -> bool:
+    blob = f"{final_msg}\n{stdout_str}\n{stderr_str}".lower()
+    mentions_effort = (
+        "reasoning_effort" in blob
+        or "model_reasoning_effort" in blob
+        or (effort.lower() in blob and "effort" in blob)
+    )
+    if not mentions_effort:
+        return False
+    return any(
+        phrase in blob
+        for phrase in (
+            "unsupported",
+            "not supported",
+            "invalid value",
+            "unknown variant",
+            "invalid reasoning",
+            "allowed values",
+            "expected one of",
+        )
+    )
+
+
+def subprocess_env() -> dict[str, str]:
+    env = os.environ.copy()
+    local_bin = str(pathlib.Path.home() / ".local" / "bin")
+    path_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    if local_bin not in path_parts:
+        env["PATH"] = os.pathsep.join([local_bin, *path_parts])
+    return env
+
+
+def codex_run_options(
+    model: str | None,
+    effort: str,
+    speed: str,
+    sandbox: str | None = None,
+    *,
+    review_mode: bool = False,
+) -> list[str]:
+    if review_mode:
+        options = [
+            "--ignore-user-config",
+            "-c", 'approval_policy="never"',
+        ]
+        resolved_model = model
+        if is_inherit_model(resolved_model):
+            cfg_model = read_configured_codex_model()
+            resolved_model = cfg_model if cfg_model != "codex-default" else None
+        if resolved_model and not is_inherit_model(resolved_model):
+            options.extend(["-m", str(resolved_model)])
+        options.extend(["-c", f'model_reasoning_effort="{effort}"'])
+        if speed == "fast":
+            options.extend(["-c", 'service_tier="priority"'])
+        options.extend(["-c", 'sandbox_mode="read-only"'])
+        return options
+
+    options = [
+        "-c", 'approval_policy="on-request"',
+        "-c", 'approvals_reviewer="auto_review"',
+    ]
+    if not is_inherit_model(model):
+        options.extend(["-m", str(model)])
+    options.extend(["-c", f'model_reasoning_effort="{effort}"'])
+    if speed == "fast":
+        options.extend(["-c", 'service_tier="priority"'])
+    if sandbox == "workspace-write":
+        options.extend([
+            "-c", 'sandbox_mode="workspace-write"',
+            "-c", "sandbox_workspace_write.network_access=true",
+        ])
+    elif sandbox == "read-only":
+        options.extend(["-c", 'sandbox_mode="read-only"'])
+    return options
+
+
+def is_tier_unsupported_error(final_msg: str, stdout_str: str, stderr_str: str) -> bool:
+    blob = f"{final_msg}\n{stdout_str}\n{stderr_str}".lower()
+    return (
+        "not supported when using codex with a chatgpt account" in blob
+        or "does not have access to model" in blob
+    )
+
+
+def fail_usage(msg: str, help_text: str) -> None:
+    sys.stdout.write(f"error: {msg}\n{help_text.strip()}\n")
+    sys.exit(2)
+
+
+def validate_speed(speed: str, source: str, help_text: str) -> str:
+    if speed not in VALID_SPEEDS:
+        reason = f"ultrafast is disabled for {source}" if speed == "ultrafast" else f"invalid {source} '{speed}'"
+        fail_usage(
+            f"{reason} (valid: {', '.join(VALID_SPEEDS)} - only free/promo Fast mode "
+            'service_tier="priority" is allowed, never ultrafast)',
+            help_text,
+        )
+    return speed
+
+
+def validate_effort(effort: str, source: str, help_text: str) -> str:
+    norm = normalize_effort(effort.strip().lower())
+    if not EFFORT_SLUG_RE.match(norm):
+        fail_usage(f"invalid {source} '{effort}' (common: {', '.join(VALID_EFFORTS)})", help_text)
+    return norm
+
+
+def run_defaults(help_text: str) -> tuple[str, str]:
+    validate_speed(DEFAULT_SPEED, "ASTRA_SPEED", help_text)
+    eff = validate_effort(DEFAULT_EFFORT, "ASTRA_EFFORT", help_text)
+    return eff, DEFAULT_SPEED
+
+
+def parse_run_flag(args: list[str], i: int, help_text: str) -> str:
+    flag = args[i]
+    if i + 1 >= len(args):
+        fail_usage(f"{flag} requires a value", help_text)
+    value = args[i + 1]
+    if flag == "--speed":
+        return validate_speed(value.strip().lower(), flag, help_text)
+    return validate_effort(value, flag, help_text)
+
+
+def fail_runtime(msg: str, fix_cmd: str) -> None:
+    sys.stdout.write(f"error: {msg}\nhelp: {fix_cmd}\n")
+    sys.exit(1)
+
+
+def check_auth(codex_bin: str) -> tuple[bool, str]:
+    proc = subprocess.run(
+        [codex_bin, "login", "status"],
+        capture_output=True,
+        text=True,
+    )
+    combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+    first_line = combined.splitlines()[0].strip() if combined else "not logged in"
+    ok = proc.returncode == 0 and "logged in" in combined.lower() and "not logged in" not in combined.lower()
+    return ok, first_line
+
+
+def codex_version(codex_bin: str) -> str:
+    try:
+        proc = subprocess.run([codex_bin, "--version"], capture_output=True, text=True, timeout=10)
+        return ((proc.stdout or "") + (proc.stderr or "")).strip().splitlines()[0]
+    except Exception:
+        return "unknown"
+
+
+def ensure_codex_fresh(
+    codex_bin: str,
+    *,
+    force: bool = False,
+    timeout_s: float | None = 90.0,
+) -> tuple[bool, str, str]:
+    """Run `codex update` automatically when stale (>12h) or forced; clears model tier cache on version bump."""
+    if not force and os.environ.get("ASTRA_NO_AUTO_UPDATE") == "1":
+        v = codex_version(codex_bin)
+        return False, v, v
+    if timeout_s is not None and timeout_s < 15.0:
+        v = codex_version(codex_bin)
+        return False, v, v
+    stamp_file = state_cache_dir() / "last_codex_update.json"
+    now = time.time()
+    if not force and stamp_file.is_file():
+        try:
+            st = json.loads(stamp_file.read_text(encoding="utf-8"))
+            if now - float(st.get("ts", 0)) < AUTO_UPDATE_TTL_SECONDS:
+                v = str(st.get("version") or codex_version(codex_bin))
+                return False, v, v
+        except (OSError, ValueError, json.JSONDecodeError):
+            pass
+
+    before_ver = codex_version(codex_bin)
+    try:
+        subprocess.run(
+            [codex_bin, "update"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=min(90.0, max(1.0, float(timeout_s))) if timeout_s is not None else 90.0,
+        )
+    except Exception:
+        pass
+    after_ver = codex_version(codex_bin)
+    stamp_file.write_text(
+        json.dumps({"ts": now, "before": before_ver, "version": after_ver}, indent=2),
+        encoding="utf-8",
+    )
+    if after_ver != before_ver:
+        tier_cache = state_cache_dir() / "tier_model.json"
+        if tier_cache.exists():
+            tier_cache.unlink()
+    return after_ver != before_ver, before_ver, after_ver
+
+
+def recent_sessions(limit: int = 5) -> list[dict]:
+    idx = pathlib.Path.home() / ".codex" / "session_index.jsonl"
+    if not idx.is_file():
+        return []
+    rows = []
+    try:
+        lines = idx.read_text(encoding="utf-8", errors="replace").splitlines()
+        for raw in reversed(lines):
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                obj = json.loads(raw)
+                rows.append(
+                    {
+                        "id": str(obj.get("id", "")),
+                        "title": str(obj.get("thread_name", "")).replace("\n", " ").strip() or "(untitled)",
+                        "updated_at": str(obj.get("updated_at", "")),
+                    }
+                )
+                if len(rows) >= limit:
+                    break
+            except json.JSONDecodeError:
+                continue
+    except OSError:
+        return []
+    return rows
+
+
+def is_quota_exhausted_error(message: str, stderr_str: str) -> bool:
+    blob = f"{message}\n{stderr_str}".lower()
+    return any(
+        phrase in blob
+        for phrase in (
+            "usage limit",
+            "hit your limit",
+            "reached your limit",
+            "rate limit exceeded",
+            "quota exceeded",
+            "insufficient_quota",
+            "try again at",
+        )
+    )
+
+
+def detect_status(message: str, returncode: int, stderr_str: str = "") -> str:
+    if returncode != 0 and is_quota_exhausted_error(message, stderr_str):
+        return "quota_exhausted"
+    stripped = message.lstrip()
+    upper = stripped[:40].upper()
+    if upper.startswith("NEEDS_INPUT:"):
+        return "needs_input"
+    if upper.startswith("NEEDS_CONTEXT:"):
+        return "needs_context"
+    if upper.startswith("BLOCKED:"):
+        return "blocked"
+    if upper.startswith("DONE:"):
+        return "done"
+    if returncode != 0:
+        return "error"
+    return "done"
+
+
+def empty_token_usage() -> dict[str, int]:
+    return {"in": 0, "cached": 0, "out": 0, "reason": 0, "total": 0}
+
+
+def normalize_token_usage(raw: dict | None) -> dict[str, int]:
+    if not isinstance(raw, dict):
+        return empty_token_usage()
+    inp = int(raw.get("input_tokens") or raw.get("in") or 0)
+    cached = int(raw.get("cached_input_tokens") or raw.get("cached") or 0)
+    out = int(raw.get("output_tokens") or raw.get("out") or 0)
+    reason = int(raw.get("reasoning_output_tokens") or raw.get("reason") or 0)
+    total = int(raw.get("total_tokens") or raw.get("total") or (inp + out))
+    return {"in": inp, "cached": cached, "out": out, "reason": reason, "total": total}
+
+
+def append_run_receipt(record: dict) -> None:
+    try:
+        ledger = state_cache_dir() / "runs.jsonl"
+        with open(ledger, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, separators=(",", ":")) + "\n")
+    except OSError:
+        pass
+
+
+def escape_toon_str(text: str) -> str:
+    cleaned = re.sub(r"\s+", " ", str(text or "")).strip()
+    return cleaned.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def format_tokens_compact(tokens: int) -> str:
+    n = max(0, int(tokens or 0))
+    if n >= 1_000_000:
+        s = f"{n / 1_000_000:.2f}".rstrip("0").rstrip(".")
+        return f"{s}M"
+    if n >= 1_000:
+        s = f"{n / 1_000:.1f}".rstrip("0").rstrip(".")
+        return f"{s}k"
+    return str(n)
+
+
+def format_telemetry_line(
+    *,
+    duration_s: float,
+    tokens: int,
+    cmds: int,
+    escalations: int,
+    review_num: int = 0,
+    review_cap: int = DEFAULT_REVIEW_CAP,
+) -> str:
+    return (
+        f"{max(0.0, float(duration_s)):.1f}s | "
+        f"{format_tokens_compact(tokens)} tok | "
+        f"{max(0, int(cmds))} cmds | "
+        f"{max(0, int(escalations))} escalations | "
+        f"review {max(0, int(review_num))}/{max(1, int(review_cap))}"
+    )
+
+
+def escape_applescript_str(text: str) -> str:
+    cleaned = re.sub(r"[\r\n]+", " ", str(text or "")).strip()
+    return cleaned.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def dispatch_alarm_notification(code: str, title: str, message: str) -> None:
+    """Emit immediate stderr banner everywhere and macOS desktop banner via osascript on Darwin."""
+    banner = f"[ASTRA ALARM:{code}] {title} - {message}\n"
+    try:
+        sys.stderr.write(banner)
+        sys.stderr.flush()
+    except OSError:
+        pass
+
+    notify_log = os.environ.get("ASTRA_NOTIFY_LOG", "").strip()
+    if notify_log:
+        try:
+            p = pathlib.Path(notify_log)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            with open(p, "a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            "code": code,
+                            "title": title,
+                            "message": message,
+                            "platform": sys.platform,
+                        },
+                        separators=(",", ":"),
+                    )
+                    + "\n"
+                )
+        except OSError:
+            pass
+
+    if sys.platform == "darwin" and os.environ.get("ASTRA_DISABLE_NOTIFY") != "1":
+        esc_msg = escape_applescript_str(message)
+        esc_title = escape_applescript_str(title)
+        script = f'display notification "{esc_msg}" with title "{esc_title}" sound name "Basso"'
+        try:
+            subprocess.run(
+                ["osascript", "-e", script],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except Exception:
+            pass
+
+
+def append_alarm_record(record: dict) -> None:
+    try:
+        ledger = state_cache_dir() / "alarms.jsonl"
+        with open(ledger, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, separators=(",", ":")) + "\n")
+    except OSError:
+        pass
+
+
+def load_alarm_records(
+    since_cutoff: datetime.datetime | None = None,
+    cd_filter: str = "",
+) -> list[dict]:
+    ledger = state_cache_dir() / "alarms.jsonl"
+    if not ledger.is_file():
+        return []
+    rows: list[dict] = []
+    try:
+        for line in ledger.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            if since_cutoff is not None:
+                dt = parse_iso_utc(rec.get("ts"))
+                if dt is not None and dt < since_cutoff:
+                    continue
+            if cd_filter:
+                cd_real = normalize_repo_path(cd_filter)
+                candidates = {
+                    str(rec.get("cwd") or ""),
+                    str(rec.get("repo_root") or ""),
+                    normalize_repo_path(str(rec.get("cwd") or "")),
+                    normalize_repo_path(str(rec.get("repo_root") or "")),
+                }
+                targets = {cd_filter, cd_real}
+                matches = any(
+                    c and t and (c == t or c.startswith(t + os.sep))
+                    for c in candidates
+                    for t in targets
+                )
+                if not matches:
+                    continue
+            rows.append(rec)
+    except OSError:
+        pass
+    return rows
+
+
+def normalize_repo_path(path_str: str) -> str:
+    if not path_str:
+        return ""
+    expanded = os.path.expanduser(path_str)
+    try:
+        return collapse_home(os.path.realpath(os.path.abspath(expanded)))
+    except OSError:
+        return collapse_home(os.path.abspath(expanded))
+
+
+def get_git_review_context(cwd: str) -> dict:
+    real_cwd = os.path.realpath(os.path.abspath(cwd))
+    repo_root = real_cwd
+    branch = ""
+    head = ""
+    head_ts: datetime.datetime | None = None
+    try:
+        top = subprocess.run(
+            ["git", "-C", real_cwd, "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if top.returncode == 0 and top.stdout.strip():
+            repo_root = os.path.realpath(top.stdout.strip())
+        br = subprocess.run(
+            ["git", "-C", real_cwd, "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if br.returncode == 0:
+            branch = br.stdout.strip()
+        hd = subprocess.run(
+            ["git", "-C", real_cwd, "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if hd.returncode == 0:
+            head = hd.stdout.strip()
+        ts_p = subprocess.run(
+            ["git", "-C", real_cwd, "log", "-1", "--format=%ct", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if ts_p.returncode == 0 and ts_p.stdout.strip().isdigit():
+            head_ts = datetime.datetime.fromtimestamp(int(ts_p.stdout.strip()), tz=datetime.timezone.utc)
+    except Exception:
+        pass
+    repo_name = pathlib.Path(repo_root).name or pathlib.Path(real_cwd).name or "repo"
+    return {
+        "cwd": real_cwd,
+        "repo_root": repo_root,
+        "repo_collapsed": collapse_home(repo_root),
+        "repo_name": repo_name,
+        "branch": branch,
+        "head": head,
+        "head_ts": head_ts,
+    }
+
+
+def canonicalize_commit_sha(repo_root: str, commit_sha: str) -> str:
+    raw = commit_sha.strip()
+    if not raw:
+        return ""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", repo_root, "rev-parse", "--verify", f"{raw}^{{commit}}"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    except Exception:
+        pass
+    return raw
+
+
+def review_scope_key(ctx: dict, *, uncommitted: bool, base_branch: str, commit_sha: str) -> tuple[str, str]:
+    if commit_sha:
+        return "commit", canonicalize_commit_sha(ctx["repo_root"], commit_sha)
+    if base_branch:
+        ref = ctx["branch"] if ctx["branch"] and ctx["branch"] != "HEAD" else ctx["head"]
+        return "base", f"{ref}:{base_branch.strip()}"
+    return "uncommitted", f"{ctx['branch']}:{ctx['head']}"
+
+
+@contextmanager
+def review_cap_lock():
+    lock_path = state_cache_dir() / "review_cap.lock"
+    fh = open(lock_path, "a+", encoding="utf-8")
+    try:
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            if fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            fh.close()
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _record_matches_review_scope(
+    rec: dict,
+    ctx: dict,
+    *,
+    scope_kind: str,
+    scope_val: str,
+    cutoff: datetime.datetime,
+) -> bool:
+    dt = parse_iso_utc(rec.get("ts"))
+    if dt is None or dt < cutoff:
+        return False
+    target_repo = ctx["repo_collapsed"]
+    rec_repo_raw = str(rec.get("repo_root") or rec.get("cwd") or "")
+    rec_repo_norm = normalize_repo_path(rec_repo_raw)
+    if rec_repo_norm != target_repo and rec_repo_raw != target_repo:
+        return False
+
+    has_scope_meta = any(k in rec for k in ("git_head", "git_branch", "review_scope_val"))
+    if has_scope_meta:
+        rec_kind = str(rec.get("review_scope_kind") or "")
+        rec_val = str(rec.get("review_scope_val") or "")
+        rec_head = str(rec.get("git_head") or "")
+        if scope_kind == "commit":
+            same_commit_val = rec_val == scope_val or canonicalize_commit_sha(ctx["repo_root"], rec_val) == scope_val
+            same_base_head = rec_kind in ("base", "uncommitted") and bool(rec_head) and rec_head == scope_val
+            if not (same_commit_val or same_base_head):
+                return False
+        elif scope_kind == "base":
+            if ctx["branch"] and ctx["branch"] != "HEAD":
+                if str(rec.get("git_branch") or "") != ctx["branch"]:
+                    if not (rec_kind == "commit" and bool(ctx["head"]) and (rec_val == ctx["head"] or canonicalize_commit_sha(ctx["repo_root"], rec_val) == ctx["head"])):
+                        return False
+            elif rec_head != ctx["head"]:
+                return False
+        else:
+            if str(rec.get("git_branch") or "") != ctx["branch"] or rec_head != ctx["head"]:
+                return False
+    else:
+        if ctx["head_ts"] is not None and dt < ctx["head_ts"]:
+            return False
+    return True
+
+
+def _load_active_inflight_reviews(window_minutes: float, now_utc: datetime.datetime) -> list[dict]:
+    path = state_cache_dir() / "review_inflight.json"
+    if not path.is_file():
+        return []
+    cutoff = now_utc - datetime.timedelta(minutes=window_minutes)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, list):
+            return []
+    except (OSError, json.JSONDecodeError):
+        return []
+    active: list[dict] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        dt = parse_iso_utc(item.get("ts"))
+        if dt is None or dt < cutoff:
+            continue
+        if not _pid_is_alive(int(item.get("pid") or 0)):
+            continue
+        active.append(item)
+    return active
+
+
+def _save_inflight_reviews(rows: list[dict], *, strict: bool = False) -> None:
+    path = state_cache_dir() / "review_inflight.json"
+    tmp = state_cache_dir() / f"review_inflight.{os.getpid()}.tmp"
+    try:
+        tmp.write_text(json.dumps(rows, separators=(",", ":")), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if strict:
+            raise
+
+
+def count_recent_reviews(
+    ctx: dict,
+    *,
+    scope_kind: str,
+    scope_val: str,
+    window_minutes: float,
+    now_utc: datetime.datetime | None = None,
+) -> list[dict]:
+    ledger = state_cache_dir() / "runs.jsonl"
+    if not ledger.is_file():
+        return []
+    now = now_utc or datetime.datetime.now(datetime.timezone.utc)
+    cutoff = now - datetime.timedelta(minutes=window_minutes)
+    matches: list[dict] = []
+    try:
+        for line in ledger.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict) or rec.get("mode") != "review":
+                continue
+            rec_status = str(rec.get("status") or "")
+            if rec_status == "alarm_review_cap_exceeded":
+                continue
+            # Do not burn a review slot on instant pre-execution CLI/quota failures with 0 tokens and 0 cmds.
+            rec_toks = normalize_token_usage(rec.get("codex_tokens"))["total"]
+            rec_dur = float(rec.get("duration_s") or 0.0)
+            rec_cmds = int(rec.get("cmds") or 0)
+            if rec_status in ("error", "quota_exhausted") and rec_toks == 0 and rec_cmds == 0 and rec_dur < 5.0:
+                continue
+            if _record_matches_review_scope(rec, ctx, scope_kind=scope_kind, scope_val=scope_val, cutoff=cutoff):
+                matches.append(rec)
+    except OSError:
+        pass
+    return matches
+
+
+def reserve_review_slot(
+    ctx: dict,
+    *,
+    scope_kind: str,
+    scope_val: str,
+    window_minutes: float,
+    review_cap: int,
+    allow_extra_review: bool,
+) -> tuple[bool, str | None, list[dict], int]:
+    """Atomically check completed + inflight reviews under lock and reserve a slot if permitted."""
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cutoff = now - datetime.timedelta(minutes=window_minutes)
+    with review_cap_lock():
+        completed = count_recent_reviews(
+            ctx,
+            scope_kind=scope_kind,
+            scope_val=scope_val,
+            window_minutes=window_minutes,
+            now_utc=now,
+        )
+        all_inflight = _load_active_inflight_reviews(window_minutes, now)
+        matching_inflight = [
+            it
+            for it in all_inflight
+            if _record_matches_review_scope(it, ctx, scope_kind=scope_kind, scope_val=scope_val, cutoff=cutoff)
+        ]
+        prior = [*completed, *matching_inflight]
+        review_num = len(prior) + 1
+        if len(prior) >= review_cap and not allow_extra_review:
+            _save_inflight_reviews(all_inflight)
+            return False, None, prior, review_num
+        lease_id = uuid.uuid4().hex
+        all_inflight.append(
+            {
+                "lease_id": lease_id,
+                "pid": os.getpid(),
+                "ts": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "session_id": f"inflight(pid={os.getpid()})",
+                "repo_root": ctx["repo_collapsed"],
+                "cwd": collapse_home(ctx["cwd"]),
+                "git_branch": ctx["branch"],
+                "git_head": ctx["head"],
+                "review_scope_kind": scope_kind,
+                "review_scope_val": scope_val,
+            }
+        )
+        _save_inflight_reviews(all_inflight, strict=True)
+        return True, lease_id, prior, review_num
+
+
+def release_review_slot(lease_id: str | None, receipt: dict | None = None) -> None:
+    """Atomically record the finished receipt (if any) and release the inflight lease under lock."""
+    with review_cap_lock():
+        if receipt is not None:
+            append_run_receipt(receipt)
+        if not lease_id:
+            return
+        now = datetime.datetime.now(datetime.timezone.utc)
+        all_inflight = _load_active_inflight_reviews(DEFAULT_REVIEW_WINDOW_MINUTES, now)
+        remaining = [it for it in all_inflight if it.get("lease_id") != lease_id]
+        _save_inflight_reviews(remaining)
+
+
+def _obj_requests_escalation(obj: object) -> bool:
+    if isinstance(obj, dict):
+        if str(obj.get("sandbox_permissions") or "").strip().lower() == "require_escalated":
+            return True
+        for k in ("input", "arguments", "command", "cmd", "params"):
+            val = obj.get(k)
+            if isinstance(val, str) and REQUIRE_ESCALATED_RE.search(val):
+                return True
+            if isinstance(val, dict) and _obj_requests_escalation(val):
+                return True
+    elif isinstance(obj, str) and REQUIRE_ESCALATED_RE.search(obj):
+        return True
+    return False
+
+
+class EventMonitor:
+    """Incremental JSONL parser tracking session_id, model, tokens, shell cmds, and escalations."""
+
+    def __init__(self, *, review_mode: bool = False) -> None:
+        self.review_mode = review_mode
+        self.session_id = ""
+        self.resolved_model = ""
+        self.stdout_usage = empty_token_usage()
+        self.rollout_usage = empty_token_usage()
+        self.fallback_texts: list[str] = []
+        self._stdout_cmd_ids: set[str] = set()
+        self._stdout_anon_cmds = 0
+        self._rollout_cmd_ids: set[str] = set()
+        self._rollout_anon_cmds = 0
+        self._stdout_esc_keys: set[str] = set()
+        self._rollout_esc_keys: set[str] = set()
+        self.escalation_reasons: list[str] = []
+        self.recent_event_summaries: list[str] = []
+        self.rollout_loaded = False
+
+    def _note_event(self, label: str) -> None:
+        self.recent_event_summaries.append(label)
+        if len(self.recent_event_summaries) > 12:
+            self.recent_event_summaries = self.recent_event_summaries[-12:]
+
+    @property
+    def usage(self) -> dict[str, int]:
+        return self.rollout_usage if self.rollout_usage["total"] >= self.stdout_usage["total"] else self.stdout_usage
+
+    @property
+    def total_tokens(self) -> int:
+        return self.usage["total"]
+
+    @property
+    def stdout_cmd_count(self) -> int:
+        return len(self._stdout_cmd_ids) + self._stdout_anon_cmds
+
+    @property
+    def rollout_cmd_count(self) -> int:
+        return len(self._rollout_cmd_ids) + self._rollout_anon_cmds
+
+    @property
+    def cmd_count(self) -> int:
+        return max(self.stdout_cmd_count, self.rollout_cmd_count)
+
+    @property
+    def stdout_escalation_count(self) -> int:
+        return len(self._stdout_esc_keys)
+
+    @property
+    def rollout_escalation_count(self) -> int:
+        return len(self._rollout_esc_keys)
+
+    @property
+    def escalation_count(self) -> int:
+        return max(self.stdout_escalation_count, self.rollout_escalation_count)
+
+    def _record_cmd(self, source: str, cid: str) -> None:
+        if source == "rollout":
+            if cid:
+                self._rollout_cmd_ids.add(cid)
+            else:
+                self._rollout_anon_cmds += 1
+        else:
+            if cid:
+                self._stdout_cmd_ids.add(cid)
+            else:
+                self._stdout_anon_cmds += 1
+
+    def _record_escalation(self, source: str, key: str, reason: str) -> None:
+        bucket = self._rollout_esc_keys if source == "rollout" else self._stdout_esc_keys
+        if key not in bucket:
+            bucket.add(key)
+            if reason not in self.escalation_reasons and len(self.escalation_reasons) < 5:
+                self.escalation_reasons.append(reason)
+
+    def ingest_line(self, raw_line: str, *, source: str = "stdout") -> None:
+        line = raw_line.strip()
+        if not line or not line.startswith("{"):
+            return
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            return
+        if not isinstance(ev, dict):
+            return
+
+        etype = str(ev.get("type") or "")
+        payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+        ptype = str(payload.get("type") or "")
+
+        # Never inspect static developer/user prompt or tool-schema definitions for escalations.
+        if ptype == "additional_tools":
+            return
+        if etype == "response_item" and ptype == "message" and payload.get("role") in ("developer", "user"):
+            return
+        if source == "stdout" and etype:
+            item_t = ev.get("item", {}).get("type") if isinstance(ev.get("item"), dict) else ""
+            if item_t:
+                self._note_event(f"{etype}:{item_t}")
+            elif ptype:
+                self._note_event(f"{etype}:{ptype}")
+            else:
+                self._note_event(etype)
+
+        # Session ID extraction
+        for container in (ev, payload):
+            if not isinstance(container, dict):
+                continue
+            for key in ("thread_id", "session_id", "conversation_id", "id"):
+                val = container.get(key)
+                if isinstance(val, str) and re.match(r"^[0-9a-fA-F-]{16,}$", val):
+                    if not self.session_id or key in ("thread_id", "session_id"):
+                        self.session_id = val
+
+        # Model extraction
+        for cand in (
+            ev.get("model"),
+            payload.get("model"),
+            (payload.get("thread_settings") or {}).get("model") if isinstance(payload.get("thread_settings"), dict) else None,
+        ):
+            if isinstance(cand, str) and cand.strip():
+                self.resolved_model = cand.strip()
+
+        # Token usage extraction
+        if etype == "event_msg" and ptype == "token_count":
+            info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
+            tu = info.get("total_token_usage")
+            if isinstance(tu, dict):
+                u = normalize_token_usage(tu)
+                if source == "rollout":
+                    self.rollout_usage = u
+                else:
+                    self.stdout_usage = u
+        elif isinstance(payload.get("info"), dict) and isinstance(payload["info"].get("total_token_usage"), dict):
+            u = normalize_token_usage(payload["info"]["total_token_usage"])
+            if source == "rollout":
+                self.rollout_usage = u
+            else:
+                self.stdout_usage = u
+        elif isinstance(ev.get("usage"), dict):
+            u = normalize_token_usage(ev["usage"])
+            if u["total"] > 0 and source != "rollout":
+                self.stdout_usage = {k: self.stdout_usage[k] + u[k] for k in self.stdout_usage}
+
+        # Fallback assistant text extraction (stdout)
+        item = ev.get("item")
+        if isinstance(item, dict):
+            itype = str(item.get("type") or "")
+            if itype in ("agent_message", "message", "assistant_message"):
+                txt = item.get("text") or item.get("content")
+                if isinstance(txt, str) and txt.strip():
+                    self.fallback_texts.append(txt.strip())
+            # Shell command counting from codex exec --json item events
+            if itype == "command_execution":
+                cid = str(item.get("id") or item.get("call_id") or "")
+                self._record_cmd(source, cid)
+                if _obj_requests_escalation(item):
+                    self._record_escalation(
+                        source,
+                        f"esc:{cid or self.cmd_count}",
+                        "sandbox_permissions=require_escalated",
+                    )
+            elif itype in ("tool_call", "function_call", "custom_tool_call"):
+                tname = str(item.get("name") or "").strip().lower()
+                cid = str(item.get("call_id") or item.get("id") or "")
+                if tname in SHELL_TOOL_NAMES:
+                    self._record_cmd(source, cid)
+                if _obj_requests_escalation(item):
+                    self._record_escalation(
+                        source,
+                        f"esc:{cid or self.cmd_count}",
+                        "sandbox_permissions=require_escalated",
+                    )
+            elif "approval" in itype.lower() or "guardian" in itype.lower() or "auto_review" in itype.lower():
+                cid = str(item.get("id") or item.get("call_id") or len(self._stdout_esc_keys))
+                self._record_escalation(source, f"item:{itype}:{cid}", f"Guardian/{itype} event")
+
+        if source == "stdout":
+            msg = ev.get("message")
+            if isinstance(msg, str) and msg.strip():
+                self.fallback_texts.append(msg.strip())
+
+        # Shell command + escalation extraction from rollout / event_msg / response_item events
+        if etype == "response_item" and ptype in ("custom_tool_call", "function_call"):
+            tname = str(payload.get("name") or "").strip().lower()
+            cid = str(payload.get("call_id") or payload.get("id") or "")
+            if tname in SHELL_TOOL_NAMES:
+                self._record_cmd(source, cid)
+            if _obj_requests_escalation(payload):
+                self._record_escalation(
+                    source,
+                    f"esc:{cid or self.cmd_count}",
+                    "sandbox_permissions=require_escalated",
+                )
+        elif etype == "event_msg" and ptype in ("exec_command_begin", "exec_command_end"):
+            cid = str(payload.get("call_id") or payload.get("id") or "")
+            self._record_cmd(source, cid)
+            if _obj_requests_escalation(payload):
+                self._record_escalation(
+                    source,
+                    f"esc:{cid or self.cmd_count}",
+                    "sandbox_permissions=require_escalated",
+                )
+
+        # Guardian / auto_review detection
+        if etype == "event_msg" and ptype == "raw_response_completed":
+            guardian = payload.get("guardian")
+            if isinstance(guardian, dict) and guardian:
+                g_key = str(payload.get("response_id") or ev.get("ordinal") or len(self._rollout_esc_keys))
+                g_model = str(guardian.get("model") or "auto_review")
+                self._record_escalation(source, f"guardian:{g_key}", f"Guardian auto_review ({g_model})")
+        elif etype == "event_msg" and (
+            "approval" in ptype.lower() or "guardian" in ptype.lower() or "auto_review" in ptype.lower()
+        ):
+            ek = str(payload.get("call_id") or payload.get("id") or ev.get("ordinal") or len(self._rollout_esc_keys))
+            self._record_escalation(source, f"ev:{ptype}:{ek}", f"Guardian/{ptype} event")
+        elif any(tok in etype.lower() for tok in ("approval", "guardian", "auto_review")):
+            ek = str(ev.get("id") or ev.get("call_id") or len(self._stdout_esc_keys))
+            self._record_escalation(source, f"top:{etype}:{ek}", f"Guardian/{etype} event")
+
+        if self.review_mode:
+            if etype == "turn_context" and str(payload.get("approvals_reviewer") or "").strip().lower() == "auto_review":
+                self._record_escalation(source, "settings:auto_review", "approvals_reviewer=auto_review enabled in review")
+            elif etype == "event_msg" and ptype == "thread_settings_applied":
+                ts = payload.get("thread_settings") if isinstance(payload.get("thread_settings"), dict) else {}
+                if str(ts.get("approvals_reviewer") or "").strip().lower() == "auto_review":
+                    self._record_escalation(source, "settings:auto_review", "approvals_reviewer=auto_review enabled in review")
+            elif str(ev.get("approvals_reviewer") or "").strip().lower() == "auto_review":
+                self._record_escalation(source, "settings:auto_review", "approvals_reviewer=auto_review enabled in review")
+
+
+def terminate_process_tree(proc: subprocess.Popen) -> None:
+    use_pg = os.name == "posix" and hasattr(os, "killpg") and proc.pid != os.getpgrp()
+
+    def _pg_alive() -> bool:
+        if not use_pg:
+            return proc.poll() is None
+        try:
+            os.killpg(proc.pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return proc.poll() is None
+
+    if proc.poll() is not None and not _pg_alive():
+        return
+    try:
+        if use_pg:
+            os.killpg(proc.pid, signal.SIGTERM)
+        else:
+            proc.terminate()
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if proc.poll() is not None and not _pg_alive():
+            return
+        time.sleep(0.05)
+    try:
+        if use_pg:
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2.0)
+    except Exception:
+        pass
+
+
+def run_monitored_codex(
+    cmd: list[str],
+    *,
+    input_text: str | None = None,
+    cwd: str,
+    env: dict[str, str],
+    review_watchdog: bool = False,
+    soft_alarm_s: float = DEFAULT_REVIEW_SOFT_ALARM_SECONDS,
+    hard_timeout_s: float | None = None,
+    max_cmds: int = DEFAULT_REVIEW_MAX_CMDS,
+    max_tokens: int = DEFAULT_REVIEW_MAX_TOKENS,
+    repo_name: str = "",
+    repo_root: str = "",
+    branch: str = "",
+    head: str = "",
+    mode: str = "review",
+    review_num: int = 0,
+    review_cap: int = DEFAULT_REVIEW_CAP,
+    base_started_mono: float | None = None,
+    fired_codes_shared: set[str] | None = None,
+) -> tuple[SimpleNamespace, EventMonitor, list[dict], bool]:
+    """Run Codex via subprocess.Popen, watching live JSONL events with soft alarms and hard timeout."""
+    monitor = EventMonitor(review_mode=review_watchdog)
+    stdout_lines: list[str] = []
+    stderr_lines: list[str] = []
+    alarms: list[dict] = []
+    fired_codes: set[str] = fired_codes_shared if fired_codes_shared is not None else set()
+    started_mono = base_started_mono if base_started_mono is not None else time.monotonic()
+    timed_out = False
+    label_repo = repo_name or pathlib.Path(cwd).name or "repo"
+
+    def trip_alarm(code: str, severity: str, title: str, detail: str) -> None:
+        if code in fired_codes:
+            return
+        fired_codes.add(code)
+        elapsed_now = round(time.monotonic() - started_mono, 1)
+        alarm_obj = {"code": code, "severity": severity, "detail": detail}
+        alarms.append(alarm_obj)
+        dispatch_alarm_notification(code, title, detail)
+        append_alarm_record(
+            {
+                "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "mode": mode,
+                "repo": label_repo,
+                "repo_root": collapse_home(repo_root or cwd),
+                "cwd": collapse_home(cwd),
+                "branch": branch,
+                "head": head,
+                "session_id": monitor.session_id,
+                "code": code,
+                "severity": severity,
+                "detail": detail,
+                "duration_s": elapsed_now,
+                "tokens": monitor.total_tokens,
+                "cmds": monitor.cmd_count,
+                "escalations": monitor.escalation_count,
+                "review_num": review_num,
+                "review_cap": review_cap,
+            }
+        )
+
+    popen_kwargs: dict = {
+        "stdin": subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "cwd": cwd,
+        "env": env,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "bufsize": 1,
+    }
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+
+    prev_sigterm = None
+    in_main_thread = threading.current_thread() is threading.main_thread()
+    if in_main_thread and hasattr(signal, "SIGTERM"):
+        def _on_sigterm(_signum, _frame):
+            raise KeyboardInterrupt("SIGTERM")
+
+        try:
+            prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+        except Exception:
+            prev_sigterm = None
+
+    try:
+        if input_text is not None and proc.stdin is not None:
+            def _write_stdin() -> None:
+                try:
+                    proc.stdin.write(input_text)
+                    proc.stdin.flush()
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+
+            threading.Thread(target=_write_stdin, daemon=True).start()
+
+        ev_q: queue.Queue[tuple[str, str | None]] = queue.Queue()
+
+        def _reader(stream, tag: str) -> None:
+            try:
+                for ln in iter(stream.readline, ""):
+                    ev_q.put((tag, ln))
+            except Exception:
+                pass
+            finally:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+                ev_q.put((f"{tag}_eof", None))
+
+        t_out = threading.Thread(target=_reader, args=(proc.stdout, "stdout"), daemon=True)
+        t_err = threading.Thread(target=_reader, args=(proc.stderr, "stderr"), daemon=True)
+        t_out.start()
+        t_err.start()
+
+        rollout_path: pathlib.Path | None = None
+        rollout_offset = 0
+        rollout_partial = ""
+        last_rollout_poll = 0.0
+
+        def poll_rollout(*, force: bool = False) -> None:
+            nonlocal rollout_path, rollout_offset, rollout_partial, last_rollout_poll
+            if not monitor.session_id:
+                return
+            now_m = time.monotonic()
+            if not force and now_m - last_rollout_poll < 0.4:
+                return
+            last_rollout_poll = now_m
+            if rollout_path is None or not rollout_path.is_file():
+                rollout_path = latest_rollout_file(monitor.session_id)
+                rollout_offset = 0
+                rollout_partial = ""
+            if rollout_path is None or not rollout_path.is_file():
+                return
+            try:
+                with open(rollout_path, "r", encoding="utf-8", errors="replace") as fh:
+                    fh.seek(rollout_offset)
+                    chunk = fh.read()
+                    rollout_offset = fh.tell()
+                monitor.rollout_loaded = True
+                if not chunk:
+                    return
+                combined = rollout_partial + chunk
+                parts = combined.splitlines(keepends=True)
+                rollout_partial = ""
+                for part in parts:
+                    if part.endswith("\n"):
+                        monitor.ingest_line(part, source="rollout")
+                    else:
+                        rollout_partial = part
+            except OSError:
+                pass
+
+        def evaluate_soft_alarms() -> None:
+            if not review_watchdog:
+                return
+            elapsed = time.monotonic() - started_mono
+            if elapsed > soft_alarm_s:
+                trip_alarm(
+                    "slow_review",
+                    "soft",
+                    f"Astra Slow Review in {label_repo}",
+                    f"wall-clock {elapsed:.1f}s exceeded {soft_alarm_s:g}s soft alarm ({monitor.cmd_count} cmds, {format_tokens_compact(monitor.total_tokens)} tok)",
+                )
+            if monitor.cmd_count > max_cmds:
+                trip_alarm(
+                    "excessive_commands",
+                    "soft",
+                    f"Astra Tool Loop in {label_repo}",
+                    f"{monitor.cmd_count} shell tool calls exceeded {max_cmds} command soft alarm",
+                )
+            if monitor.total_tokens > max_tokens:
+                trip_alarm(
+                    "excessive_tokens",
+                    "soft",
+                    f"Astra High Token Burn in {label_repo}",
+                    f"{format_tokens_compact(monitor.total_tokens)} tokens exceeded {format_tokens_compact(max_tokens)} soft alarm",
+                )
+            if monitor.escalation_count > 0:
+                reason = monitor.escalation_reasons[0] if monitor.escalation_reasons else "sandbox escalation / Guardian auto_review"
+                trip_alarm(
+                    "escalation_detected",
+                    "soft",
+                    f"Astra Escalation Alert in {label_repo}",
+                    f"{monitor.escalation_count} escalation/Guardian event(s) detected ({reason})",
+                )
+
+        eof_seen: set[str] = set()
+        while len(eof_seen) < 2:
+            try:
+                tag, payload_line = ev_q.get(timeout=0.2)
+                if tag == "stdout" and payload_line is not None:
+                    stdout_lines.append(payload_line)
+                    monitor.ingest_line(payload_line, source="stdout")
+                elif tag == "stderr" and payload_line is not None:
+                    stderr_lines.append(payload_line)
+                elif tag in ("stdout_eof", "stderr_eof"):
+                    eof_seen.add(tag)
+            except queue.Empty:
+                pass
+
+            poll_rollout(force=False)
+            evaluate_soft_alarms()
+
+            if hard_timeout_s is not None and (time.monotonic() - started_mono) >= hard_timeout_s:
+                timed_out = True
+                elapsed = time.monotonic() - started_mono
+                trip_alarm(
+                    "timeout",
+                    "hard",
+                    f"Astra Review Timed Out in {label_repo}",
+                    f"terminated after {elapsed:.1f}s hard timeout ({hard_timeout_s:g}s cap; {monitor.cmd_count} cmds, {format_tokens_compact(monitor.total_tokens)} tok)",
+                )
+                terminate_process_tree(proc)
+                break
+
+        if not timed_out:
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                terminate_process_tree(proc)
+        t_out.join(timeout=1.0)
+        t_err.join(timeout=1.0)
+        while True:
+            try:
+                tag, payload_line = ev_q.get_nowait()
+                if tag == "stdout" and payload_line is not None:
+                    stdout_lines.append(payload_line)
+                    monitor.ingest_line(payload_line, source="stdout")
+                elif tag == "stderr" and payload_line is not None:
+                    stderr_lines.append(payload_line)
+            except queue.Empty:
+                break
+
+        poll_rollout(force=True)
+        if rollout_partial.strip():
+            monitor.ingest_line(rollout_partial, source="rollout")
+        evaluate_soft_alarms()
+    except BaseException:
+        terminate_process_tree(proc)
+        raise
+    finally:
+        if prev_sigterm is not None:
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except Exception:
+                pass
+
+    rc = 124 if timed_out else (proc.returncode if proc.returncode is not None else 1)
+    result = SimpleNamespace(returncode=rc, stdout="".join(stdout_lines), stderr="".join(stderr_lines))
+    return result, monitor, alarms, timed_out
+
+
+def read_rollout_baseline(session_id: str) -> tuple[dict[str, int], int, int, bool]:
+    """Snapshot cumulative rollout tokens/cmds/escalations before resuming an existing session."""
+    if not session_id:
+        return empty_token_usage(), 0, 0, False
+    rollout = latest_rollout_file(session_id)
+    if not rollout or not rollout.is_file():
+        return empty_token_usage(), 0, 0, False
+    mon = EventMonitor(review_mode=False)
+    try:
+        with open(rollout, "r", encoding="utf-8", errors="replace") as fh:
+            for ln in fh:
+                mon.ingest_line(ln, source="rollout")
+    except OSError:
+        return empty_token_usage(), 0, 0, False
+    return dict(mon.rollout_usage), mon.cmd_count, mon.escalation_count, True
+
+
+def snapshot_session_index() -> dict[str, str]:
+    """Snapshot {session_id: updated_at} before spawning Codex so fallback never steals pre-existing sessions."""
+    return {
+        str(rec.get("id") or ""): str(rec.get("updated_at") or "")
+        for rec in recent_sessions(25)
+        if rec.get("id")
+    }
+
+
+def collect_telemetry_from_run(
+    jsonl_stdout: str,
+    last_msg_file: pathlib.Path,
+    *,
+    session_id_hint: str = "",
+    monitor: EventMonitor | None = None,
+    review_mode: bool = False,
+    returncode: int = 0,
+    run_started_utc: datetime.datetime | None = None,
+    pre_session_index: dict[str, str] | None = None,
+) -> tuple[str, str, str, dict[str, int], int, int]:
+    """Return (session_id, final_msg, resolved_model, usage, cmds, escalations)."""
+    mon = monitor if monitor is not None else EventMonitor(review_mode=review_mode)
+    if monitor is None:
+        for ln in jsonl_stdout.splitlines():
+            mon.ingest_line(ln, source="stdout")
+
+    session_id = mon.session_id or session_id_hint
+    if not session_id and returncode == 0 and run_started_utc is not None:
+        recent = recent_sessions(1)
+        if recent:
+            rec_id = str(recent[0].get("id") or "")
+            rec_upd = str(recent[0].get("updated_at") or "")
+            rec_dt = parse_iso_utc(rec_upd)
+            changed_since_start = (
+                pre_session_index is None
+                or rec_id not in pre_session_index
+                or pre_session_index.get(rec_id) != rec_upd
+            )
+            if rec_id and rec_dt is not None and rec_dt >= run_started_utc and changed_since_start:
+                session_id = rec_id
+                mon.session_id = session_id
+
+    if session_id and (monitor is None or not mon.rollout_loaded):
+        rollout = latest_rollout_file(session_id)
+        if rollout and rollout.is_file():
+            try:
+                with open(rollout, "r", encoding="utf-8", errors="replace") as fh:
+                    for ln in fh:
+                        mon.ingest_line(ln, source="rollout")
+                mon.rollout_loaded = True
+            except OSError:
+                pass
+
+    final_msg = ""
+    if last_msg_file.is_file():
+        final_msg = last_msg_file.read_text(encoding="utf-8", errors="replace").strip()
+    if not final_msg and mon.fallback_texts:
+        final_msg = mon.fallback_texts[-1]
+    return session_id, final_msg, mon.resolved_model, mon.usage, mon.cmd_count, mon.escalation_count
+
+
+MAX_PREPACKED_DIFF_CHARS = 120000
+
+
+def collect_review_diff_snapshot(
+    cwd: str,
+    *,
+    uncommitted: bool = True,
+    base_branch: str = "",
+    commit_sha: str = "",
+) -> str:
+    """Pre-pack git status + diff stat + bounded patch so review needs <= 6 read-only file reads."""
+    sections: list[str] = []
+    try:
+        if uncommitted:
+            st = subprocess.run(
+                ["git", "-C", cwd, "status", "--short"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            ).stdout.strip()
+            if st:
+                sections.append(f"### git status --short\n```\n{st[:12000]}\n```")
+            stat_out = subprocess.run(
+                ["git", "-C", cwd, "diff", "--stat", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            ).stdout.strip()
+            if stat_out:
+                sections.append(f"### git diff --stat HEAD\n```\n{stat_out[:12000]}\n```")
+            patch_out = subprocess.run(
+                ["git", "-C", cwd, "diff", "--unified=3", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            ).stdout.strip()
+        elif base_branch:
+            stat_out = subprocess.run(
+                ["git", "-C", cwd, "diff", "--stat", f"{base_branch}...HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            ).stdout.strip()
+            if stat_out:
+                sections.append(f"### git diff --stat {base_branch}...HEAD\n```\n{stat_out[:12000]}\n```")
+            patch_out = subprocess.run(
+                ["git", "-C", cwd, "diff", "--unified=3", f"{base_branch}...HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            ).stdout.strip()
+        else:
+            patch_out = subprocess.run(
+                ["git", "-C", cwd, "show", "--stat", "--unified=3", commit_sha],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            ).stdout.strip()
+
+        if patch_out:
+            if len(patch_out) > MAX_PREPACKED_DIFF_CHARS:
+                patch_out = (
+                    patch_out[:MAX_PREPACKED_DIFF_CHARS]
+                    + f"\n... (diff truncated at {MAX_PREPACKED_DIFF_CHARS} chars; read remaining files directly)"
+                )
+            sections.append(f"### unified diff\n```diff\n{patch_out}\n```")
+    except Exception:
+        pass
+    return "\n\n".join(sections)
+
+
+def build_cold_review_prompt(
+    scope_desc: str,
+    intent_text: str = "",
+    focus_text: str = "",
+    diff_snapshot: str = "",
+) -> str:
+    intent_block = f"Intent & Non-Negotiable Constraints:\n{intent_text}\n\n" if intent_text else ""
+    focus_block = f"Focus instructions:\n{focus_text}\n\n" if focus_text else ""
+    diff_block = f"Pre-collected Git Snapshot:\n{diff_snapshot}\n\n" if diff_snapshot else ""
+    return (
+        "Perform a fast, independent, cold code review of "
+        f"{scope_desc}, reading surrounding full function/file context before flagging any delta.\n\n"
+        f"{intent_block}{focus_block}"
+        "Execution Speed & Scope Rules:\n"
+        "1. Review STATICALLY in read-only mode using the pre-collected diff below plus at most 6 batched read-only shell commands (`sed`/`nl`/`rg`/`git`) to read untracked or surrounding files. NEVER write temporary `/tmp` test harnesses, spawn mock servers, run network fetches, or request escalated sandbox permissions.\n"
+        "2. Report ONLY concrete S0/S1 defects: real user or UI breakages, build/deploy failures, wrong money/unit calculations, authorization/role/PII leaks, data corruption, single-fault error bugs, or violated constraints.\n"
+        "3. Flag any unverified third-party CLI/config flags or test-example overfitting (hardcoded sample words instead of domain rules) as S1.\n"
+        "4. For every finding, include exact `file:line`, severity (`S0` or `S1`), and the concrete triggering input/state that breaks the code.\n"
+        "5. Do NOT escalate synthetic compound multi-fault permutations, hypothetical future changes, or style/naming nitpicks to S0/S1 (omit them).\n"
+        "6. End your review with `VERDICT: CLEAN` if zero S0/S1 defects survive verification, or `VERDICT: ISSUES_FOUND` if one or more S0/S1 defects exist.\n\n"
+        f"{diff_block}"
+    )
+
+
+def is_review_clean(review_msg: str) -> bool:
+    text = (review_msg or "").strip()
+    if not text:
+        return False
+    if re.search(r"(?im)^\s*VERDICT:\s*ISSUES_FOUND\b", text):
+        return False
+    if re.search(r"(?im)^\s*VERDICT:\s*CLEAN\b", text):
+        return True
+    if re.search(r"\bS[01]\b|severity\s*:\s*s[01]", text, re.IGNORECASE):
+        return False
+    return True
+
+
+def git_has_uncommitted_changes(cwd: str) -> bool:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", cwd, "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        return proc.returncode == 0 and bool((proc.stdout or "").strip())
+    except Exception:
+        return False
+
+
+def run_verify_cmd(verify_cmd: str, cwd: str) -> tuple[bool, int, str]:
+    try:
+        proc = subprocess.run(
+            verify_cmd,
+            shell=True,
+            cwd=cwd,
+            env=subprocess_env(),
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        return proc.returncode == 0, proc.returncode, combined
+    except subprocess.TimeoutExpired as exc:
+        out = (exc.stdout or "") if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", errors="replace")
+        err = (exc.stderr or "") if isinstance(exc.stderr, str) else (exc.stderr or b"").decode("utf-8", errors="replace")
+        combined = f"Verification command timed out after 300s.\n{out}\n{err}".strip()
+        return False, 124, combined
+    except Exception as exc:
+        return False, 1, str(exc)
+
+
+def run_with_dynamic_fallbacks(
+    exec_fn,
+    codex_bin: str,
+    model: str,
+    explicit_model: bool,
+    effort: str,
+    *,
+    deadline_mono: float | None = None,
+):
+    """Run a Codex command with runtime-only effort fallback and optional tier fallback (zero model-prefix caps)."""
+    cur_model = model
+    cur_effort = effort
+    proc, sid, fmsg, rmodel, usage, meta = exec_fn(cur_model, cur_effort)
+
+    # Never retry after a watchdog hard timeout.
+    if not meta.get("timed_out"):
+        # Dynamic effort step-down only when the CLI rejects the requested reasoning effort at runtime.
+        for _ in range(3):
+            if proc.returncode == 0 or not is_unsupported_effort_error(fmsg, proc.stdout or "", proc.stderr or "", cur_effort):
+                break
+            nxt = next_fallback_effort(cur_effort)
+            if not nxt or nxt == cur_effort:
+                break
+            cur_effort = nxt
+            proc, sid, fmsg, rmodel, usage, meta = exec_fn(cur_model, cur_effort)
+            if meta.get("timed_out"):
+                break
+
+        # Dynamic tier fallback only if the CLI explicitly rejects the model on the active plan.
+        if (
+            not meta.get("timed_out")
+            and proc.returncode != 0
+            and is_tier_unsupported_error(fmsg, proc.stdout or "", proc.stderr or "")
+        ):
+            rem = (deadline_mono - time.monotonic()) if deadline_mono is not None else 90.0
+            bumped = False
+            if rem > 0:
+                bumped, _, _ = ensure_codex_fresh(codex_bin, force=True, timeout_s=rem)
+            if bumped:
+                proc, sid, fmsg, rmodel, usage, meta = exec_fn(cur_model, cur_effort)
+            if (
+                not meta.get("timed_out")
+                and proc.returncode != 0
+                and not explicit_model
+                and FALLBACK_MODEL
+                and cur_model != FALLBACK_MODEL
+                and is_tier_unsupported_error(fmsg, proc.stdout or "", proc.stderr or "")
+            ):
+                record_tier_fallback(cur_model, FALLBACK_MODEL)
+                cur_model = FALLBACK_MODEL
+                proc, sid, fmsg, rmodel, usage, meta = exec_fn(cur_model, cur_effort)
+
+    effective_model = rmodel or (read_configured_codex_model() if is_inherit_model(cur_model) else cur_model)
+    return proc, sid, fmsg, cur_model, effective_model, cur_effort, usage, meta
+
+
+def load_cached_output(session_id: str) -> dict | None:
+    cache_dir = state_cache_dir()
+    if session_id:
+        safe_id = re.sub(r"[^a-zA-Z0-9_.-]", "_", session_id)
+        target = cache_dir / f"{safe_id}.json"
+    else:
+        target = cache_dir / "last.json"
+    if not target.is_file():
+        return None
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def save_cached_output(session_id: str, payload: dict) -> None:
+    if not session_id:
+        return
+    cache_dir = state_cache_dir()
+    safe_id = re.sub(r"[^a-zA-Z0-9_.-]", "_", session_id)
+    (cache_dir / f"{safe_id}.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    (cache_dir / "last.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def emit_run_result(
+    *,
+    mode: str,
+    session_id: str,
+    status: str,
+    model: str,
+    effort: str,
+    speed: str,
+    cwd: str,
+    message: str,
+    full: bool,
+    stderr_tail: str = "",
+    gate_summary: str = "",
+    gate_findings: str = "",
+    telemetry_line: str = "",
+    alarms: list[dict] | None = None,
+) -> None:
+    total_chars = len(message)
+    truncated = False
+    shown = message
+    if not full and total_chars > TRUNCATE_CHARS:
+        shown = message[:TRUNCATE_CHARS].rstrip() + f"\n... (truncated, {total_chars} chars total)"
+        truncated = True
+
+    sys.stdout.write("astra_run:\n")
+    sys.stdout.write(f"  mode: {mode}\n")
+    sys.stdout.write(f"  status: {status}\n")
+    sys.stdout.write(f"  session_id: {session_id or 'unknown'}\n")
+    sys.stdout.write(f"  model: {model}\n")
+    sys.stdout.write(f"  effort: {effort}\n")
+    sys.stdout.write(f"  speed: {speed}\n")
+    sys.stdout.write(f"  cwd: {collapse_home(cwd)}\n")
+    if telemetry_line:
+        sys.stdout.write(f"  telemetry: {telemetry_line}\n")
+    if alarms:
+        sys.stdout.write(f"  alarms[{len(alarms)}]{{code,severity,detail}}:\n")
+        for al in alarms:
+            a_code = str(al.get("code") or "alarm")
+            a_sev = str(al.get("severity") or "soft")
+            a_det = escape_toon_str(str(al.get("detail") or ""))
+            sys.stdout.write(f'    {a_code},{a_sev},"{a_det}"\n')
+    if gate_summary:
+        sys.stdout.write(f"  gate: {gate_summary}\n")
+    if shown:
+        indented = "\n".join("    " + ln for ln in shown.splitlines())
+        sys.stdout.write(f"  message: |\n{indented}\n")
+    else:
+        sys.stdout.write("  message: (empty response)\n")
+    if gate_findings:
+        indented_g = "\n".join("    " + ln for ln in gate_findings.splitlines())
+        sys.stdout.write(f"  gate_findings: |\n{indented_g}\n")
+    if status in ("error", "quota_exhausted", "alarm_timeout") and stderr_tail:
+        indented_err = "\n".join("    " + ln for ln in stderr_tail.splitlines()[-12:])
+        sys.stdout.write(f"  diagnostics: |\n{indented_err}\n")
+
+    hints: list[str] = []
+    target_ref = session_id or "--last"
+    if truncated:
+        hints.append(f"Run `astra view {target_ref} --full` to read the complete {total_chars}-char response")
+    if status == "alarm_review_cap_exceeded":
+        hints.append(
+            "STOP - do NOT auto-loop into Check #3+. Report remaining P0 doubts or findings to the user and ask whether to ship or approve an extra review."
+        )
+        hints.append(
+            "Only after explicit user approval, re-run with `--allow-extra-review`."
+        )
+    elif status == "alarm_timeout":
+        hints.append(
+            f"Review hit hard timeout; inspect partial `message`/`diagnostics` and `astra stats` before deciding next steps."
+        )
+        hints.append(
+            "If the diff is unusually large, narrow scope (`--base` or smaller PR) or pass `--timeout <sec>` only if justified."
+        )
+    elif status == "quota_exhausted":
+        hints.append(
+            "STOP - do NOT switch models or code silently. Report Codex reset time + done vs. remaining tasks to the user and ask how to proceed."
+        )
+    elif status in ("needs_input", "needs_context"):
+        hints.append(f'Run `astra resume {target_ref} "<answer>"` after resolving the question')
+    elif status == "needs_attention" and mode == "task":
+        hints.append(f'Inspect `gate_findings` & `git diff`; resolve or run `astra resume {target_ref} "<fix>"`')
+    elif status == "done" and mode == "task":
+        hints.append(f'Inspect `git diff` & verify live runtime; if incomplete, run `astra resume {target_ref} "<follow-up>"`')
+    if hints:
+        sys.stdout.write(f"help[{len(hints)}]:\n")
+        for h in hints:
+            sys.stdout.write(f"  {h}\n")
+
+
+def defaults_help(effort: str, speed: str) -> str:
+    effort_note = (
+        "extra high reasoning depth; pass --effort ultra/ultracode or persistent to override"
+        if effort == "xhigh"
+        else ("maximum reasoning + automatic task delegation; alias: ultracode" if effort == "ultra" else "ASTRA_EFFORT override")
+    )
+    speed_note = 'service_tier="priority" Fast mode' if speed == "fast" else "use Codex settings"
+    return (
+        f"default_effort: {effort} ({effort_note})\n"
+        f"default_speed: {speed} ({speed_note}; ultrafast disabled)"
+    )
+
+
+RUN_DEFAULTS_HELP = defaults_help("xhigh", "fast")
+RUN_OPTIONS_HELP = f"""  --effort <level>                   {'|'.join(VALID_EFFORTS)} or future slug (ASTRA_EFFORT)
+  --speed <fast|inherit>             Use Fast or inherit the Codex tier (ASTRA_SPEED)"""
+
+HOME_HELP = """
+help:
+  astra task "<prompt>" [--cd <dir>] [--verify "<cmd>"] [--sandbox workspace-write|read-only] [--worktree]
+  astra review ["<prompt>"] [--cd <dir>] [--uncommitted | --base <branch> | --commit <sha>] [--timeout <sec>] [--allow-extra-review]
+  astra resume <session_id|--last> "<prompt>" [--cd <dir>]
+  astra view <session_id|--last> [--full]
+  astra watch [<session_id>] [--once]
+  astra stats [--brain <id-or-path>] [--since <24h|ISO>] [--cd <dir>]
+  astra update
+run_options:
+  --model <slug|inherit>             Default: inherit (uses active Codex CLI / config.toml default model)
+  --effort <level>                   Default: xhigh for task, review and resume
+  --speed <fast|inherit>             Default: fast (service_tier="priority", ultrafast disabled)
+""".strip()
+
+TASK_HELP = f"""
+usage: astra task "<prompt>" [options]  (stdin is appended if piped)
+{RUN_DEFAULTS_HELP}
+options:
+  --cd <dir>                         Working directory (default: current directory)
+  --skill <name-or-path>             Inject craft/design SKILL.md instruction first (repeatable)
+  --verify <cmd>                     Deterministic test/build command run inside the closed-loop gate (repeatable)
+  --max-rounds <0..4>                Max internal auto-fix rounds before waking orchestrator (default: {DEFAULT_MAX_ROUNDS})
+  --no-gate                          Skip the automatic cold-review gate on workspace-write tasks
+  --model <slug|inherit>             Codex model slug (default: inherit active Codex default)
+{RUN_OPTIONS_HELP}
+  --sandbox <mode>                   workspace-write|read-only (default: workspace-write)
+  --worktree                         Execute inside an isolated Codex-managed Git worktree
+  --image <file>                     Attach image file (repeatable)
+  --raw-prompt                       Do not prepend the orchestrator status contract (disables auto-gate)
+  --full                             Print complete response without truncation (default limit: {TRUNCATE_CHARS} chars)
+examples:
+  astra task "Propose 3 layout & motion directions for Podium.tsx" --skill attention-ui-architect --sandbox read-only --cd ~/project
+  astra task "Implement Option 2 in Podium.tsx" --skill design-taste-frontend --verify "npm run typecheck && npm test" --cd ~/project
+""".strip()
+
+REVIEW_HELP = f"""
+usage: astra review ["<prompt>"] [options]
+{RUN_DEFAULTS_HELP}
+options:
+  --cd <dir>                         Repository directory (default: current directory)
+  --intent <summary>                 Goal & constraints so reviewer doesn't flag intentional design choices
+  --uncommitted                      Review staged, unstaged, and untracked changes
+  --base <branch>                    Review changes against base branch (e.g. main)
+  --commit <sha>                     Review changes introduced by a specific commit
+  --timeout <sec>                    Hard timeout in seconds (default: {int(DEFAULT_REVIEW_TIMEOUT_SECONDS)}, soft alarm at {int(DEFAULT_REVIEW_SOFT_ALARM_SECONDS)}s)
+  --allow-extra-review               Override the 2-review circuit-breaker (use ONLY after explicit user approval)
+  --model <slug|inherit>             Codex model slug (default: inherit active Codex default)
+{RUN_OPTIONS_HELP}
+  --full                             Print complete review output without truncation (default limit: {TRUNCATE_CHARS} chars)
+examples:
+  astra review --uncommitted --intent "Remove THE GLASS viewport; keep HOUSE PLAN modal intact" --cd ~/project
+  astra review "Focus on race conditions and SQL LIMIT filtering" --base main --timeout 180
+""".strip()
+
+RESUME_HELP = f"""
+usage: astra resume <session_id|--last> "<prompt>" [options]
+{RUN_DEFAULTS_HELP}
+options:
+  --cd <dir>                         Working directory (default: current directory)
+  --model <slug|inherit>             Codex model slug (default: inherit active Codex default)
+  --sandbox <mode>                   workspace-write | read-only (default: saved session mode or workspace-write)
+{RUN_OPTIONS_HELP}
+  --image <file>                     Attach image file (repeatable)
+  --raw-prompt                       Do not append the orchestrator status reminder
+  --full                             Print complete response without truncation (default limit: {TRUNCATE_CHARS} chars)
+examples:
+  astra resume 019b2f4a-1234-7000-8000-abcdef123456 "User picked Option A: 0 candles burned."
+  astra resume --last "Mirror the same check in revealSession at line 1220."
+""".strip()
+
+VIEW_HELP = """
+usage: astra view <session_id|--last> [--full]
+options:
+  --full                             Print complete cached response without truncation
+examples:
+  astra view --last --full
+""".strip()
+
+STATS_HELP = """
+usage: astra stats [options]
+options:
+  --brain <id-or-path>               Antigravity conversation ID or transcript.jsonl path (repeatable)
+  --since <24h|7d|30m|ISO>           Filter runs and orchestrator steps since this cutoff
+  --cd <dir>                         Filter Codex gate receipts to this repository path
+examples:
+  astra stats
+  astra stats --since 24h
+  astra stats --brain <conversation-id>
+""".strip()
+
+
+def cmd_home() -> None:
+    effort, speed = run_defaults(HOME_HELP)
+    exe = collapse_home(str(pathlib.Path(__file__).resolve()))
+    codex_bin = find_codex()
+    sys.stdout.write(f"bin: {exe}\n")
+    sys.stdout.write("description: Model-agnostic orchestrator for OpenAI Codex coding tasks, closed-loop gates, cold reviews, and telemetry\n")
+    sys.stdout.write(defaults_help(effort, speed) + "\n")
+    if not codex_bin:
+        sys.stdout.write("codex_cli: missing\n")
+        sys.stdout.write("help[1]:\n  Install OpenAI Codex CLI (`npm i -g @openai/codex`) and run `codex login`\n")
+        return
+
+    ok, status_line = check_auth(codex_bin)
+    _, _, ver = ensure_codex_fresh(codex_bin, force=False)
+    eff_model, model_note = resolve_cached_default_model(DEFAULT_MODEL, explicit_model=False)
+    sys.stdout.write(f"codex_cli: {ver} (auto-updates via `codex update`)\n")
+    sys.stdout.write(f"auth: {status_line}\n")
+    if model_note:
+        sys.stdout.write(f"active_model: {eff_model} ({model_note})\n")
+    else:
+        sys.stdout.write(f"active_model: {eff_model}\n")
+    sessions = recent_sessions(5)
+    if sessions:
+        sys.stdout.write(f"recent_sessions[{len(sessions)}]{{id,updated_at,title}}:\n")
+        for s in sessions:
+            title = s["title"][:70]
+            sys.stdout.write(f'  {s["id"]},{s["updated_at"]},"{title}"\n')
+    else:
+        sys.stdout.write("recent_sessions: 0 saved Codex sessions found\n")
+
+    if not ok:
+        sys.stdout.write("help[1]:\n  Run `codex login` (or `codex login --device-auth` on remote hosts) to authenticate ChatGPT\n")
+    else:
+        sys.stdout.write(
+            "help[4]:\n"
+            '  Run `astra task "<spec>" --verify "<test-cmd>" --cd <repo>` to delegate with closed-loop verify + cold review\n'
+            "  Run `astra review --uncommitted --cd <repo>` for an independent local cold diff review\n"
+            '  Run `astra resume <session_id> "<answer>"` to continue an existing thread\n'
+            "  Run `astra stats` to inspect gate self-heal rate and orchestrator token efficiency\n"
+        )
+
+
+def parse_and_run_task(args: list[str]) -> None:
+    if "--help" in args or "-h" in args:
+        sys.stdout.write(TASK_HELP + "\n")
+        return
+
+    cwd = os.getcwd()
+    model = DEFAULT_MODEL
+    explicit_model = False
+    effort, speed = run_defaults(TASK_HELP)
+    sandbox = "workspace-write"
+    worktree = False
+    raw_prompt = False
+    no_gate = False
+    max_rounds = DEFAULT_MAX_ROUNDS
+    full = False
+    verify_cmds: list[str] = []
+    images: list[str] = []
+    skills: list[str] = []
+    positionals: list[str] = []
+
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--cd":
+            if i + 1 >= len(args):
+                fail_usage("--cd requires a directory path", TASK_HELP)
+            cwd = os.path.expanduser(args[i + 1])
+            i += 2
+        elif a == "--skill":
+            if i + 1 >= len(args):
+                fail_usage("--skill requires a skill name or path to SKILL.md", TASK_HELP)
+            skills.append(args[i + 1].strip())
+            i += 2
+        elif a == "--verify":
+            if i + 1 >= len(args):
+                fail_usage("--verify requires a shell command string", TASK_HELP)
+            cmd_str = args[i + 1].strip()
+            if not cmd_str:
+                fail_usage("--verify command cannot be empty", TASK_HELP)
+            verify_cmds.append(cmd_str)
+            i += 2
+        elif a == "--max-rounds":
+            if i + 1 >= len(args):
+                fail_usage("--max-rounds requires an integer between 0 and 4", TASK_HELP)
+            try:
+                max_rounds = int(args[i + 1])
+            except ValueError:
+                fail_usage(f"invalid --max-rounds '{args[i + 1]}' (expected integer 0..4)", TASK_HELP)
+            if max_rounds < 0 or max_rounds > 4:
+                fail_usage(f"invalid --max-rounds '{max_rounds}' (valid range: 0..4)", TASK_HELP)
+            i += 2
+        elif a == "--no-gate":
+            no_gate = True
+            i += 1
+        elif a == "--model":
+            if i + 1 >= len(args):
+                fail_usage("--model requires a model slug", TASK_HELP)
+            model = args[i + 1].strip()
+            explicit_model = not is_inherit_model(model)
+            i += 2
+        elif a == "--effort":
+            effort = parse_run_flag(args, i, TASK_HELP)
+            i += 2
+        elif a == "--speed":
+            speed = parse_run_flag(args, i, TASK_HELP)
+            i += 2
+        elif a == "--sandbox":
+            if i + 1 >= len(args):
+                fail_usage("--sandbox requires workspace-write or read-only", TASK_HELP)
+            sandbox = args[i + 1]
+            if sandbox not in VALID_SANDBOXES:
+                fail_usage(f"invalid --sandbox '{sandbox}' (valid: {', '.join(VALID_SANDBOXES)})", TASK_HELP)
+            i += 2
+        elif a == "--worktree":
+            worktree = True
+            i += 1
+        elif a == "--image":
+            if i + 1 >= len(args):
+                fail_usage("--image requires a file path", TASK_HELP)
+            images.append(os.path.expanduser(args[i + 1]))
+            i += 2
+        elif a == "--raw-prompt":
+            raw_prompt = True
+            i += 1
+        elif a == "--full":
+            full = True
+            i += 1
+        elif a.startswith("-"):
+            fail_usage(f"unknown flag {a} for `task`", TASK_HELP)
+        else:
+            positionals.append(a)
+            i += 1
+
+    stdin_data = ""
+    if not sys.stdin.isatty():
+        stdin_data = sys.stdin.read().strip()
+
+    prompt_text = " ".join(positionals).strip()
+    if not prompt_text and not stdin_data:
+        fail_usage("a task prompt is required (pass as argument or via stdin)", TASK_HELP)
+
+    if not os.path.isdir(cwd):
+        fail_runtime(f"working directory does not exist: {cwd}", "Pass an existing directory to `--cd <dir>`")
+
+    resolved_skills: list[pathlib.Path] = []
+    home_p = pathlib.Path.home()
+    cwd_p = pathlib.Path(cwd).resolve()
+    for sk in skills:
+        expanded = pathlib.Path(os.path.expanduser(sk))
+        candidates = [
+            expanded if expanded.name.endswith(".md") else expanded / "SKILL.md",
+            expanded,
+            cwd_p / ".agents" / "skills" / sk / "SKILL.md",
+            cwd_p / ".agent" / "skills" / sk / "SKILL.md",
+            home_p / ".agents" / "skills" / sk / "SKILL.md",
+            home_p / ".gemini" / "config" / "skills" / sk / "SKILL.md",
+            home_p / ".codex" / "skills" / sk / "SKILL.md",
+        ]
+        hit = next((c.resolve() for c in candidates if c.is_file()), None)
+        if not hit:
+            fail_runtime(
+                f"skill '{sk}' not found in workspace .agents/skills or ~/.agents/skills",
+                "Check `ls ~/.agents/skills` or pass an explicit path to SKILL.md",
+            )
+        resolved_skills.append(hit)
+
+    codex_bin = find_codex()
+    if not codex_bin:
+        fail_runtime("codex CLI is not installed on PATH", "Install `@openai/codex` and run `codex login`")
+    ensure_codex_fresh(codex_bin, force=False)
+    ok, auth_msg = check_auth(codex_bin)
+    if not ok:
+        fail_runtime(f"Codex is not authenticated ({auth_msg})", "Run `codex login` in Antigravity terminal")
+
+    combined_prompt = prompt_text
+    if stdin_data:
+        combined_prompt = f"{prompt_text}\n\n<context>\n{stdin_data}\n</context>" if prompt_text else stdin_data
+    if resolved_skills:
+        skill_lines = "\n".join(
+            f"Read {sp} before anything else and follow its craft/workflow instructions."
+            for sp in resolved_skills
+        )
+        combined_prompt = f"{skill_lines}\n\n{combined_prompt}"
+
+    verify_cmd = " && ".join(verify_cmds)
+    model, _ = resolve_cached_default_model(model, explicit_model)
+    started_mono = time.monotonic()
+    run_started_utc = datetime.datetime.now(datetime.timezone.utc)
+    git_ctx = get_git_review_context(cwd)
+    review_cap = DEFAULT_REVIEW_CAP
+    soft_alarm_s = env_positive_float("ASTRA_SOFT_ALARM_SECONDS", DEFAULT_REVIEW_SOFT_ALARM_SECONDS)
+    hard_timeout_s = env_positive_float("ASTRA_HARD_TIMEOUT_SECONDS", DEFAULT_REVIEW_TIMEOUT_SECONDS)
+    max_review_cmds = env_positive_int("ASTRA_MAX_REVIEW_CMDS", DEFAULT_REVIEW_MAX_CMDS)
+    max_review_tokens = env_positive_int("ASTRA_MAX_REVIEW_TOKENS", DEFAULT_REVIEW_MAX_TOKENS)
+
+    with tempfile.TemporaryDirectory(prefix="astra-") as tmpdir:
+        last_file = pathlib.Path(tmpdir) / "last_message.txt"
+
+        def exec_builder_once(target_model: str, target_effort: str):
+            prompt = combined_prompt
+            if not raw_prompt:
+                contract = ORCHESTRATION_CONTRACT
+                if target_effort == "persistent":
+                    contract += f"\n\n{PERSISTENT_CONTRACT}"
+                prompt = f"{contract}\n\n[TASK]\n{combined_prompt}"
+            if last_file.exists():
+                last_file.unlink()
+            cmd = [
+                codex_bin,
+                "exec",
+                *codex_run_options(target_model, target_effort, speed, sandbox),
+                "-s",
+                sandbox,
+                "--trust",
+                "--skip-git-repo-check",
+                "--json",
+                "-o",
+                str(last_file),
+            ]
+            if worktree:
+                cmd.append("--worktree")
+            for img in images:
+                cmd.extend(["-i", img])
+            cmd.append("-")
+            pre_idx = snapshot_session_index()
+            p = subprocess.run(cmd, input=prompt, cwd=cwd, env=subprocess_env(), capture_output=True, text=True)
+            sid, fmsg, rmodel, usage, cmds, escalations = collect_telemetry_from_run(
+                p.stdout or "",
+                last_file,
+                returncode=p.returncode,
+                run_started_utc=run_started_utc,
+                pre_session_index=pre_idx,
+            )
+            return p, sid, fmsg, rmodel, usage, {"cmds": cmds, "escalations": escalations, "alarms": [], "timed_out": False}
+
+        def exec_builder_resume(builder_sid: str, fix_prompt: str, target_model: str, target_effort: str):
+            if last_file.exists():
+                last_file.unlink()
+            cmd = [
+                codex_bin,
+                "exec",
+                "resume",
+                *codex_run_options(target_model, target_effort, speed, sandbox),
+                "--trust",
+                "--skip-git-repo-check",
+                "--json",
+                "-o",
+                str(last_file),
+                builder_sid if builder_sid else "--last",
+                "-",
+            ]
+            pre_idx = snapshot_session_index()
+            p = subprocess.run(cmd, input=fix_prompt, cwd=cwd, env=subprocess_env(), capture_output=True, text=True)
+            sid, fmsg, rmodel, usage, cmds, escalations = collect_telemetry_from_run(
+                p.stdout or "",
+                last_file,
+                session_id_hint=builder_sid,
+                returncode=p.returncode,
+                run_started_utc=run_started_utc,
+                pre_session_index=pre_idx,
+            )
+            return p, sid, fmsg, rmodel, usage, {"cmds": cmds, "escalations": escalations, "alarms": [], "timed_out": False}
+
+        def make_internal_review_exec(rev_started_mono: float, rev_started_utc: datetime.datetime, slot_num: int):
+            fired_shared: set[str] = set()
+            rev_cum_alarms: list[dict] = []
+
+            def exec_internal_review(target_model: str, target_effort: str):
+                if last_file.exists():
+                    last_file.unlink()
+                elapsed_so_far = round(time.monotonic() - rev_started_mono, 1)
+                if elapsed_so_far >= hard_timeout_s:
+                    if "timeout" not in fired_shared:
+                        fired_shared.add("timeout")
+                        detail = f"killed after {elapsed_so_far:.1f}s hard timeout ({hard_timeout_s:g}s)"
+                        al = {"code": "timeout", "severity": "hard", "detail": detail}
+                        rev_cum_alarms.append(al)
+                        dispatch_alarm_notification("timeout", f"Astra Hard Timeout in {git_ctx['repo_name']}", detail)
+                        append_alarm_record(
+                            {
+                                "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                "mode": "task_review",
+                                "repo": git_ctx["repo_name"],
+                                "repo_root": git_ctx["repo_collapsed"],
+                                "cwd": collapse_home(cwd),
+                                "branch": git_ctx["branch"],
+                                "head": git_ctx["head"],
+                                "session_id": "",
+                                "code": "timeout",
+                                "severity": "hard",
+                                "detail": detail,
+                                "duration_s": elapsed_so_far,
+                                "tokens": 0,
+                                "cmds": 0,
+                                "escalations": 0,
+                                "review_num": slot_num,
+                                "review_cap": review_cap,
+                            }
+                        )
+                    timeout_res = SimpleNamespace(returncode=124, stdout="", stderr="")
+                    return timeout_res, "", "", "", empty_token_usage(), {
+                        "cmds": 0,
+                        "escalations": 0,
+                        "alarms": list(rev_cum_alarms),
+                        "timed_out": True,
+                    }
+                snap = collect_review_diff_snapshot(cwd, uncommitted=True)
+                review_prompt = build_cold_review_prompt(
+                    "staged, unstaged, and untracked changes (`git status` / `git diff`)",
+                    intent_text=combined_prompt[:2000],
+                    diff_snapshot=snap,
+                )
+                cmd = [
+                    codex_bin,
+                    "exec",
+                    *codex_run_options(target_model, target_effort, speed, "read-only", review_mode=True),
+                    "-s",
+                    "read-only",
+                    "--skip-git-repo-check",
+                    "--json",
+                    "-o",
+                    str(last_file),
+                    "-",
+                ]
+                pre_idx = snapshot_session_index()
+                p, mon, rev_alarms, rev_timed_out = run_monitored_codex(
+                    cmd,
+                    input_text=review_prompt,
+                    cwd=cwd,
+                    env=subprocess_env(),
+                    review_watchdog=True,
+                    soft_alarm_s=soft_alarm_s,
+                    hard_timeout_s=hard_timeout_s,
+                    max_cmds=max_review_cmds,
+                    max_tokens=max_review_tokens,
+                    repo_name=git_ctx["repo_name"],
+                    repo_root=git_ctx["repo_root"],
+                    branch=git_ctx["branch"],
+                    head=git_ctx["head"],
+                    mode="task_review",
+                    review_num=slot_num,
+                    review_cap=review_cap,
+                    base_started_mono=rev_started_mono,
+                    fired_codes_shared=fired_shared,
+                )
+                rev_cum_alarms.extend(rev_alarms)
+                sid, fmsg, rmodel, usage, cmds, escalations = collect_telemetry_from_run(
+                    p.stdout or "",
+                    last_file,
+                    monitor=mon,
+                    review_mode=True,
+                    returncode=p.returncode,
+                    run_started_utc=rev_started_utc,
+                    pre_session_index=pre_idx,
+                )
+                return p, sid, fmsg, rmodel, usage, {
+                    "cmds": cmds,
+                    "escalations": escalations,
+                    "alarms": list(rev_cum_alarms),
+                    "timed_out": rev_timed_out,
+                }
+
+            return exec_internal_review
+
+        session_usages: dict[str, dict[str, int]] = {}
+        session_cmds: dict[str, int] = {}
+        session_escalations: dict[str, int] = {}
+        all_alarms: list[dict] = []
+
+        def record_metrics(sid_key: str, usage: dict[str, int], meta: dict, *, cumulative: bool) -> None:
+            if usage and usage.get("total", 0) > 0:
+                prev = session_usages.get(sid_key)
+                if prev is None:
+                    session_usages[sid_key] = dict(usage)
+                elif cumulative:
+                    if usage["total"] >= prev["total"] and latest_rollout_file(sid_key) is not None:
+                        session_usages[sid_key] = dict(usage)
+                    else:
+                        session_usages[sid_key] = {k: prev[k] + usage[k] for k in prev}
+                else:
+                    session_usages[sid_key] = dict(usage)
+            c = int(meta.get("cmds") or 0)
+            e = int(meta.get("escalations") or 0)
+            if cumulative and latest_rollout_file(sid_key) is not None:
+                session_cmds[sid_key] = max(session_cmds.get(sid_key, 0), c)
+                session_escalations[sid_key] = max(session_escalations.get(sid_key, 0), e)
+            else:
+                session_cmds[sid_key] = session_cmds.get(sid_key, 0) + c
+                session_escalations[sid_key] = session_escalations.get(sid_key, 0) + e
+            for al in meta.get("alarms") or []:
+                all_alarms.append(al)
+
+        proc, session_id, final_msg, active_model_arg, effective_model, used_effort, usage, b_meta = run_with_dynamic_fallbacks(
+            exec_builder_once, codex_bin, model, explicit_model, effort
+        )
+        record_metrics(session_id or "builder-0", usage, b_meta, cumulative=True)
+        status = detect_status(final_msg, proc.returncode, proc.stderr or "")
+        stderr_tail = (proc.stderr or "").strip()
+
+        verify_enabled = bool(verify_cmd) and sandbox == "workspace-write" and not worktree
+        review_gate_enabled = (
+            sandbox == "workspace-write"
+            and not no_gate
+            and not raw_prompt
+            and not worktree
+        )
+        gate_enabled = verify_enabled or review_gate_enabled
+        rounds_used = 0
+        v1_verify_passed: bool | None = None
+        final_verify_passed: bool | None = None
+        v1_review_clean: bool | None = None
+        final_review_clean: bool | None = None
+        gate_state = "skipped"
+        gate_findings = ""
+        review_runs = 0
+
+        if gate_enabled and status == "done":
+            while True:
+                if verify_enabled:
+                    v_ok, v_rc, v_out = run_verify_cmd(verify_cmd, cwd)
+                    if v1_verify_passed is None:
+                        v1_verify_passed = v_ok
+                    final_verify_passed = v_ok
+                    if not v_ok:
+                        tail = v_out.strip()[-4000:]
+                        if rounds_used >= max_rounds:
+                            gate_state = "verify_failed"
+                            gate_findings = f"Verification command failed (exit {v_rc}): {verify_cmd}\n{tail[-2500:]}"
+                            status = "needs_attention"
+                            break
+                        rounds_used += 1
+                        fix_prompt = (
+                            f"Verification command failed (exit {v_rc}): {verify_cmd}\n"
+                            "Fix the root cause in scope without weakening tests or making drive-by edits, "
+                            "re-run verification, and begin your reply with DONE:.\n\n"
+                            f"{tail}"
+                        )
+                        r_proc, r_sid, r_msg, active_model_arg, r_eff_model, used_effort, r_usage, r_meta = run_with_dynamic_fallbacks(
+                            lambda tm, te: exec_builder_resume(session_id, fix_prompt, tm, te),
+                            codex_bin,
+                            active_model_arg,
+                            explicit_model,
+                            used_effort,
+                        )
+                        if r_sid and not session_id:
+                            session_id = r_sid
+                        if r_eff_model:
+                            effective_model = r_eff_model
+                        record_metrics(session_id or f"builder-{rounds_used}", r_usage, r_meta, cumulative=True)
+                        if r_msg:
+                            final_msg = r_msg
+                        stderr_tail = (r_proc.stderr or "").strip() or stderr_tail
+                        status = detect_status(final_msg, r_proc.returncode, r_proc.stderr or "")
+                        if status != "done":
+                            gate_state = f"builder_{status}"
+                            break
+                        continue
+
+                if review_gate_enabled:
+                    if not git_has_uncommitted_changes(cwd):
+                        gate_state = "clean_no_diff" if review_runs == 0 else "clean"
+                        break
+                    rev_git_ctx = get_git_review_context(cwd)
+                    rev_scope_kind, rev_scope_val = review_scope_key(
+                        rev_git_ctx, uncommitted=True, base_branch="", commit_sha=""
+                    )
+                    slot_allowed, slot_lease_id, _, slot_num = reserve_review_slot(
+                        rev_git_ctx,
+                        scope_kind=rev_scope_kind,
+                        scope_val=rev_scope_val,
+                        window_minutes=DEFAULT_REVIEW_WINDOW_MINUTES,
+                        review_cap=review_cap,
+                        allow_extra_review=False,
+                    )
+                    if not slot_allowed or review_runs >= review_cap:
+                        if slot_lease_id:
+                            release_review_slot(slot_lease_id)
+                        gate_state = "review_cap_reached"
+                        gate_findings = (
+                            f"Reached {review_cap}/{review_cap} cold review cap in active 60m window; "
+                            "inspect git diff and verification results before shipping."
+                        )
+                        status = "needs_attention"
+                        break
+                    review_runs += 1
+                    rev_t0 = time.monotonic()
+                    rev_utc0 = datetime.datetime.now(datetime.timezone.utc)
+                    slot_released = False
+                    try:
+                        rev_exec = make_internal_review_exec(rev_t0, rev_utc0, slot_num)
+                        rev_proc, rev_sid, rev_msg, _, rev_eff_model, rev_eff, rev_usage, rev_meta = run_with_dynamic_fallbacks(
+                            rev_exec,
+                            codex_bin,
+                            active_model_arg,
+                            explicit_model,
+                            used_effort,
+                            deadline_mono=rev_t0 + hard_timeout_s,
+                        )
+                        rev_dur = round(time.monotonic() - rev_t0, 1)
+                        rev_status = (
+                            "alarm_timeout"
+                            if rev_meta.get("timed_out")
+                            else (
+                                "quota_exhausted"
+                                if rev_proc.returncode != 0 and is_quota_exhausted_error(rev_msg, rev_proc.stderr or "")
+                                else ("error" if rev_proc.returncode != 0 and not rev_msg else "done")
+                            )
+                        )
+                        rev_receipt = {
+                            "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            "mode": "review",
+                            "origin": "task_gate",
+                            "session_id": rev_sid,
+                            "cwd": collapse_home(cwd),
+                            "repo_root": rev_git_ctx["repo_collapsed"],
+                            "git_branch": rev_git_ctx["branch"],
+                            "git_head": rev_git_ctx["head"],
+                            "review_scope_kind": rev_scope_kind,
+                            "review_scope_val": rev_scope_val,
+                            "review_num": slot_num,
+                            "review_cap": review_cap,
+                            "model": rev_eff_model,
+                            "effort": rev_eff,
+                            "speed": speed,
+                            "sandbox": "read-only",
+                            "status": rev_status,
+                            "gate_enabled": True,
+                            "final_review_clean": is_review_clean(rev_msg) if rev_status == "done" else None,
+                            "duration_s": rev_dur,
+                            "cmds": int(rev_meta.get("cmds") or 0),
+                            "escalations": int(rev_meta.get("escalations") or 0),
+                            "alarms": list(rev_meta.get("alarms") or []),
+                            "codex_tokens": rev_usage,
+                        }
+                        release_review_slot(slot_lease_id, receipt=rev_receipt)
+                        slot_released = True
+                    finally:
+                        if not slot_released:
+                            release_review_slot(slot_lease_id)
+                    record_metrics(rev_sid or f"review-{review_runs}", rev_usage, rev_meta, cumulative=False)
+                    if rev_meta.get("timed_out"):
+                        gate_state = "review_timeout"
+                        gate_findings = f"Cold review hit {hard_timeout_s:g}s hard timeout"
+                        status = "needs_attention"
+                        break
+                    if rev_proc.returncode != 0 and is_quota_exhausted_error(rev_msg, rev_proc.stderr or ""):
+                        status = "quota_exhausted"
+                        gate_state = "quota_exhausted"
+                        final_msg = rev_msg or (rev_proc.stderr or "").strip()
+                        stderr_tail = (rev_proc.stderr or "").strip()
+                        break
+                    if rev_proc.returncode != 0 and not rev_msg:
+                        gate_state = "review_error"
+                        gate_findings = (rev_proc.stderr or "Cold review failed with empty output").strip()[-2500:]
+                        status = "needs_attention"
+                        break
+                    clean = is_review_clean(rev_msg)
+                    if v1_review_clean is None:
+                        v1_review_clean = clean
+                    final_review_clean = clean
+                    if clean:
+                        gate_state = "clean"
+                        break
+                    if rounds_used >= max_rounds:
+                        gate_state = "issues_remaining"
+                        gate_findings = rev_msg.strip()[:4000]
+                        status = "needs_attention"
+                        break
+                    rounds_used += 1
+                    fix_prompt = (
+                        "An independent cold review found S0/S1 issues in your uncommitted diff. "
+                        "Verify each finding against full file context (fix real bugs and add/update regression tests; "
+                        "push back briefly if a finding is false), ensure verification passes, and begin your reply with DONE:.\n\n"
+                        f"{rev_msg}"
+                    )
+                    r_proc, r_sid, r_msg, active_model_arg, r_eff_model, used_effort, r_usage, r_meta = run_with_dynamic_fallbacks(
+                        lambda tm, te: exec_builder_resume(session_id, fix_prompt, tm, te),
+                        codex_bin,
+                        active_model_arg,
+                        explicit_model,
+                        used_effort,
+                    )
+                    if r_sid and not session_id:
+                        session_id = r_sid
+                    if r_eff_model:
+                        effective_model = r_eff_model
+                    record_metrics(session_id or f"builder-{rounds_used}", r_usage, r_meta, cumulative=True)
+                    if r_msg:
+                        final_msg = r_msg
+                    stderr_tail = (r_proc.stderr or "").strip() or stderr_tail
+                    status = detect_status(final_msg, r_proc.returncode, r_proc.stderr or "")
+                    if status != "done":
+                        gate_state = f"builder_{status}"
+                        break
+                    continue
+
+                gate_state = "clean"
+                break
+
+        self_healed = bool(rounds_used > 0 and gate_state in ("clean", "clean_no_diff") and status == "done")
+        gate_summary = ""
+        if gate_enabled and gate_state != "skipped":
+            v_lbl = "pass" if final_verify_passed is True else ("fail" if final_verify_passed is False else "skipped")
+            if final_review_clean is True:
+                r_lbl = "clean"
+            elif final_review_clean is False:
+                r_lbl = "issues"
+            elif gate_state == "clean_no_diff":
+                r_lbl = "skipped_clean_tree"
+            elif gate_state == "review_cap_reached":
+                r_lbl = f"cap_{review_cap}_of_{review_cap}"
+            elif gate_state in ("review_error", "review_timeout"):
+                r_lbl = "timeout" if gate_state == "review_timeout" else "error"
+            else:
+                r_lbl = "skipped"
+            gate_summary = (
+                f"{gate_state} (rounds={rounds_used}, self_healed={str(self_healed).lower()}, "
+                f"verify={v_lbl}, cold_review={r_lbl})"
+            )
+
+        total_tokens = empty_token_usage()
+        for u in session_usages.values():
+            for k in total_tokens:
+                total_tokens[k] += u.get(k, 0)
+        total_cmds = sum(session_cmds.values())
+        total_escalations = sum(session_escalations.values())
+        duration_s = round(time.monotonic() - started_mono, 1)
+        telemetry_line = format_telemetry_line(
+            duration_s=duration_s,
+            tokens=total_tokens["total"],
+            cmds=total_cmds,
+            escalations=total_escalations,
+            review_num=review_runs,
+            review_cap=review_cap,
+        )
+
+        payload = {
+            "mode": "task",
+            "status": status,
+            "session_id": session_id,
+            "model": effective_model,
+            "effort": used_effort,
+            "speed": speed,
+            "sandbox": sandbox,
+            "cwd": cwd,
+            "gate": gate_summary,
+            "gate_findings": gate_findings,
+            "telemetry": telemetry_line,
+            "alarms": all_alarms,
+            "message": final_msg,
+            "returncode": proc.returncode,
+        }
+        save_cached_output(session_id or "last", payload)
+        append_run_receipt(
+            {
+                "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "mode": "task",
+                "session_id": session_id,
+                "cwd": collapse_home(cwd),
+                "repo_root": git_ctx["repo_collapsed"],
+                "git_branch": git_ctx["branch"],
+                "git_head": git_ctx["head"],
+                "model": effective_model,
+                "effort": used_effort,
+                "speed": speed,
+                "sandbox": sandbox,
+                "status": status,
+                "gate_enabled": gate_enabled,
+                "gate_state": gate_state,
+                "verify_cmd_set": bool(verify_cmd),
+                "rounds_used": rounds_used,
+                "v1_verify_passed": v1_verify_passed,
+                "v1_review_clean": v1_review_clean,
+                "final_verify_passed": final_verify_passed,
+                "final_review_clean": final_review_clean,
+                "self_healed": self_healed,
+                "duration_s": duration_s,
+                "cmds": total_cmds,
+                "escalations": total_escalations,
+                "alarms": all_alarms,
+                "codex_tokens": total_tokens,
+            }
+        )
+        emit_run_result(
+            mode="task",
+            session_id=session_id,
+            status=status,
+            model=effective_model,
+            effort=used_effort,
+            speed=speed,
+            cwd=cwd,
+            message=final_msg,
+            full=full,
+            stderr_tail=stderr_tail,
+            gate_summary=gate_summary,
+            gate_findings=gate_findings,
+            telemetry_line=telemetry_line,
+            alarms=all_alarms,
+        )
+        if status in ("error", "quota_exhausted"):
+            sys.exit(1)
+
+
+def run_review(args: list[str]) -> None:
+    if "--help" in args or "-h" in args:
+        sys.stdout.write(REVIEW_HELP + "\n")
+        return
+
+    cwd = os.getcwd()
+    model = DEFAULT_MODEL
+    explicit_model = False
+    effort, speed = run_defaults(REVIEW_HELP)
+    intent_text = ""
+    uncommitted = False
+    base_branch = ""
+    commit_sha = ""
+    timeout_s = env_positive_float("ASTRA_HARD_TIMEOUT_SECONDS", DEFAULT_REVIEW_TIMEOUT_SECONDS)
+    allow_extra_review = False
+    full = False
+    positionals: list[str] = []
+
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--cd":
+            if i + 1 >= len(args):
+                fail_usage("--cd requires a directory path", REVIEW_HELP)
+            cwd = os.path.expanduser(args[i + 1])
+            i += 2
+        elif a == "--intent":
+            if i + 1 >= len(args):
+                fail_usage("--intent requires a short goal/constraints string", REVIEW_HELP)
+            intent_text = args[i + 1].strip()
+            i += 2
+        elif a == "--model":
+            if i + 1 >= len(args):
+                fail_usage("--model requires a model slug", REVIEW_HELP)
+            model = args[i + 1].strip()
+            explicit_model = not is_inherit_model(model)
+            i += 2
+        elif a == "--effort":
+            effort = parse_run_flag(args, i, REVIEW_HELP)
+            i += 2
+        elif a == "--speed":
+            speed = parse_run_flag(args, i, REVIEW_HELP)
+            i += 2
+        elif a == "--uncommitted":
+            uncommitted = True
+            i += 1
+        elif a == "--base":
+            if i + 1 >= len(args):
+                fail_usage("--base requires a branch name", REVIEW_HELP)
+            base_branch = args[i + 1]
+            i += 2
+        elif a == "--commit":
+            if i + 1 >= len(args):
+                fail_usage("--commit requires a commit SHA", REVIEW_HELP)
+            commit_sha = args[i + 1]
+            i += 2
+        elif a == "--timeout":
+            if i + 1 >= len(args):
+                fail_usage("--timeout requires a positive number of seconds", REVIEW_HELP)
+            timeout_s = validate_timeout_arg(args[i + 1], "--timeout", REVIEW_HELP)
+            i += 2
+        elif a == "--allow-extra-review":
+            allow_extra_review = True
+            i += 1
+        elif a == "--full":
+            full = True
+            i += 1
+        elif a.startswith("-"):
+            fail_usage(f"unknown flag {a} for `review`", REVIEW_HELP)
+        else:
+            positionals.append(a)
+            i += 1
+
+    scopes_chosen = sum([1 if uncommitted else 0, 1 if base_branch else 0, 1 if commit_sha else 0])
+    if scopes_chosen > 1:
+        fail_usage("choose at most one of --uncommitted, --base <branch>, or --commit <sha>", REVIEW_HELP)
+    if scopes_chosen == 0:
+        uncommitted = True
+
+    if not os.path.isdir(cwd):
+        fail_runtime(f"working directory does not exist: {cwd}", "Pass an existing directory to `--cd <dir>`")
+
+    git_ctx = get_git_review_context(cwd)
+    scope_kind, scope_val = review_scope_key(
+        git_ctx,
+        uncommitted=uncommitted,
+        base_branch=base_branch,
+        commit_sha=commit_sha,
+    )
+    review_cap = DEFAULT_REVIEW_CAP
+    window_minutes = DEFAULT_REVIEW_WINDOW_MINUTES
+    soft_alarm_s = env_positive_float("ASTRA_SOFT_ALARM_SECONDS", DEFAULT_REVIEW_SOFT_ALARM_SECONDS)
+    max_review_cmds = env_positive_int("ASTRA_MAX_REVIEW_CMDS", DEFAULT_REVIEW_MAX_CMDS)
+    max_review_tokens = env_positive_int("ASTRA_MAX_REVIEW_TOKENS", DEFAULT_REVIEW_MAX_TOKENS)
+
+    allowed, lease_id, prior_reviews, review_num = reserve_review_slot(
+        git_ctx,
+        scope_kind=scope_kind,
+        scope_val=scope_val,
+        window_minutes=window_minutes,
+        review_cap=review_cap,
+        allow_extra_review=allow_extra_review,
+    )
+
+    if not allowed:
+        branch_lbl = git_ctx["branch"] or (git_ctx["head"][:7] if git_ctx["head"] else "working-tree")
+        alarm_title = f"Astra Blocked Check #{review_num} in {git_ctx['repo_name']}"
+        alarm_detail = (
+            f"Check #{review_num} refused: {len(prior_reviews)}/{review_cap} reviews already ran within "
+            f"{int(window_minutes)}m for {git_ctx['repo_name']} ({branch_lbl})"
+        )
+        alarm_obj = {"code": "review_cap_exceeded", "severity": "block", "detail": alarm_detail}
+        dispatch_alarm_notification("review_cap_exceeded", alarm_title, alarm_detail)
+        now_ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        append_alarm_record(
+            {
+                "ts": now_ts,
+                "mode": "review",
+                "repo": git_ctx["repo_name"],
+                "repo_root": git_ctx["repo_collapsed"],
+                "cwd": collapse_home(cwd),
+                "branch": git_ctx["branch"],
+                "head": git_ctx["head"],
+                "session_id": "",
+                "code": "review_cap_exceeded",
+                "severity": "block",
+                "detail": alarm_detail,
+                "duration_s": 0.0,
+                "tokens": 0,
+                "cmds": 0,
+                "escalations": 0,
+                "review_num": review_num,
+                "review_cap": review_cap,
+            }
+        )
+        telemetry_line = format_telemetry_line(
+            duration_s=0.0,
+            tokens=0,
+            cmds=0,
+            escalations=0,
+            review_num=review_num,
+            review_cap=review_cap,
+        )
+        prior_lines = [
+            f"- {r.get('ts', '?')} | session={r.get('session_id') or 'unknown'} | {r.get('duration_s', 0)}s | "
+            f"{format_tokens_compact(normalize_token_usage(r.get('codex_tokens'))['total'])} tok"
+            for r in prior_reviews[-5:]
+        ]
+        block_msg = (
+            f"BLOCKED: Mechanical 2-review circuit-breaker stopped Check #{review_num} in {git_ctx['repo_name']} ({branch_lbl}).\n"
+            f"Recent reviews in active {int(window_minutes)}m window ({len(prior_reviews)}/{review_cap}):\n"
+            + "\n".join(prior_lines)
+            + "\nStop here and ask the user whether to ship or explicitly approve an extra review (`--allow-extra-review`)."
+        )
+        eff_model_lbl = read_configured_codex_model() if is_inherit_model(model) else model
+        payload = {
+            "mode": "review",
+            "status": "alarm_review_cap_exceeded",
+            "session_id": "",
+            "model": eff_model_lbl,
+            "effort": effort,
+            "speed": speed,
+            "sandbox": "read-only",
+            "cwd": cwd,
+            "telemetry": telemetry_line,
+            "alarms": [alarm_obj],
+            "message": block_msg,
+            "returncode": 2,
+        }
+        save_cached_output("last", payload)
+        append_run_receipt(
+            {
+                "ts": now_ts,
+                "mode": "review",
+                "session_id": "",
+                "cwd": collapse_home(cwd),
+                "repo_root": git_ctx["repo_collapsed"],
+                "git_branch": git_ctx["branch"],
+                "git_head": git_ctx["head"],
+                "review_scope_kind": scope_kind,
+                "review_scope_val": scope_val,
+                "review_num": review_num,
+                "review_cap": review_cap,
+                "model": eff_model_lbl,
+                "effort": effort,
+                "speed": speed,
+                "sandbox": "read-only",
+                "status": "alarm_review_cap_exceeded",
+                "gate_enabled": False,
+                "final_review_clean": None,
+                "duration_s": 0.0,
+                "cmds": 0,
+                "escalations": 0,
+                "alarms": [alarm_obj],
+                "codex_tokens": empty_token_usage(),
+            }
+        )
+        emit_run_result(
+            mode="review",
+            session_id="",
+            status="alarm_review_cap_exceeded",
+            model=eff_model_lbl,
+            effort=effort,
+            speed=speed,
+            cwd=cwd,
+            message=block_msg,
+            full=full,
+            telemetry_line=telemetry_line,
+            alarms=[alarm_obj],
+        )
+        sys.exit(2)
+
+    lease_released = False
+    try:
+        codex_bin = find_codex()
+        if not codex_bin:
+            fail_runtime("codex CLI is not installed on PATH", "Install `@openai/codex` and run `codex login`")
+        ensure_codex_fresh(codex_bin, force=False)
+        ok, auth_msg = check_auth(codex_bin)
+        if not ok:
+            fail_runtime(f"Codex is not authenticated ({auth_msg})", "Run `codex login` in Antigravity terminal")
+
+        prompt_text = " ".join(positionals).strip()
+        model, _ = resolve_cached_default_model(model, explicit_model)
+        started_mono = time.monotonic()
+        run_started_utc = datetime.datetime.now(datetime.timezone.utc)
+        fired_codes_shared: set[str] = set()
+        cumulative_alarms: list[dict] = []
+
+        with tempfile.TemporaryDirectory(prefix="astra-rev-") as tmpdir:
+            last_file = pathlib.Path(tmpdir) / "last_message.txt"
+
+            def exec_review_once(target_model: str, target_effort: str):
+                if last_file.exists():
+                    last_file.unlink()
+                elapsed_so_far = round(time.monotonic() - started_mono, 1)
+                if elapsed_so_far >= timeout_s:
+                    if "timeout" not in fired_codes_shared:
+                        fired_codes_shared.add("timeout")
+                        detail = f"killed after {elapsed_so_far:.1f}s hard timeout ({timeout_s:g}s)"
+                        al = {"code": "timeout", "severity": "hard", "detail": detail}
+                        cumulative_alarms.append(al)
+                        dispatch_alarm_notification("timeout", f"Astra Hard Timeout in {git_ctx['repo_name']}", detail)
+                        append_alarm_record(
+                            {
+                                "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                "mode": "review",
+                                "repo": git_ctx["repo_name"],
+                                "repo_root": git_ctx["repo_collapsed"],
+                                "cwd": collapse_home(cwd),
+                                "branch": git_ctx["branch"],
+                                "head": git_ctx["head"],
+                                "session_id": "",
+                                "code": "timeout",
+                                "severity": "hard",
+                                "detail": detail,
+                                "duration_s": elapsed_so_far,
+                                "tokens": 0,
+                                "cmds": 0,
+                                "escalations": 0,
+                                "review_num": review_num,
+                                "review_cap": review_cap,
+                            }
+                        )
+                    timeout_res = SimpleNamespace(returncode=124, stdout="", stderr="")
+                    return timeout_res, "", "", "", empty_token_usage(), {
+                        "cmds": 0,
+                        "escalations": 0,
+                        "alarms": list(cumulative_alarms),
+                        "timed_out": True,
+                        "event_summaries": [],
+                    }
+                if prompt_text or intent_text:
+                    scope_desc = (
+                        "staged, unstaged, and untracked changes (`git status` / `git diff`)"
+                        if uncommitted
+                        else (f"changes against base branch `{base_branch}` (`git diff {base_branch}...HEAD`)" if base_branch else f"commit `{commit_sha}` (`git show {commit_sha}`)")
+                    )
+                    snap = collect_review_diff_snapshot(
+                        cwd,
+                        uncommitted=uncommitted,
+                        base_branch=base_branch,
+                        commit_sha=commit_sha,
+                    )
+                    review_prompt = build_cold_review_prompt(
+                        scope_desc,
+                        intent_text=intent_text,
+                        focus_text=prompt_text,
+                        diff_snapshot=snap,
+                    )
+                    cmd = [
+                        codex_bin,
+                        "exec",
+                        *codex_run_options(target_model, target_effort, speed, "read-only", review_mode=True),
+                        "-s",
+                        "read-only",
+                        "--skip-git-repo-check",
+                        "--json",
+                        "-o",
+                        str(last_file),
+                        "-",
+                    ]
+                    input_payload: str | None = review_prompt
+                else:
+                    cmd = [
+                        codex_bin,
+                        "exec",
+                        "review",
+                        *codex_run_options(target_model, target_effort, speed, "read-only", review_mode=True),
+                        "--json",
+                        "-o",
+                        str(last_file),
+                    ]
+                    if uncommitted:
+                        cmd.append("--uncommitted")
+                    elif base_branch:
+                        cmd.extend(["--base", base_branch])
+                    elif commit_sha:
+                        cmd.extend(["--commit", commit_sha])
+                    input_payload = None
+
+                pre_idx = snapshot_session_index()
+                p, mon, rev_alarms, timed_out = run_monitored_codex(
+                    cmd,
+                    input_text=input_payload,
+                    cwd=cwd,
+                    env=subprocess_env(),
+                    review_watchdog=True,
+                    soft_alarm_s=soft_alarm_s,
+                    hard_timeout_s=timeout_s,
+                    max_cmds=max_review_cmds,
+                    max_tokens=max_review_tokens,
+                    repo_name=git_ctx["repo_name"],
+                    repo_root=git_ctx["repo_root"],
+                    branch=git_ctx["branch"],
+                    head=git_ctx["head"],
+                    mode="review",
+                    review_num=review_num,
+                    review_cap=review_cap,
+                    base_started_mono=started_mono,
+                    fired_codes_shared=fired_codes_shared,
+                )
+                cumulative_alarms.extend(rev_alarms)
+                sid, fmsg, rmodel, usage, cmds, escalations = collect_telemetry_from_run(
+                    p.stdout or "",
+                    last_file,
+                    monitor=mon,
+                    review_mode=True,
+                    returncode=p.returncode,
+                    run_started_utc=run_started_utc,
+                    pre_session_index=pre_idx,
+                )
+                return p, sid, fmsg, rmodel, usage, {
+                    "cmds": cmds,
+                    "escalations": escalations,
+                    "alarms": list(cumulative_alarms),
+                    "timed_out": timed_out,
+                    "event_summaries": list(mon.recent_event_summaries),
+                }
+
+            proc, session_id, final_msg, _, effective_model, used_effort, usage, meta = run_with_dynamic_fallbacks(
+                exec_review_once,
+                codex_bin,
+                model,
+                explicit_model,
+                effort,
+                deadline_mono=started_mono + timeout_s,
+            )
+
+            duration_s = round(time.monotonic() - started_mono, 1)
+            cmds = int(meta.get("cmds") or 0)
+            escalations = int(meta.get("escalations") or 0)
+            alarms = list(meta.get("alarms") or [])
+            timed_out = bool(meta.get("timed_out"))
+
+            if timed_out:
+                status = "alarm_timeout"
+                final_msg = (
+                    f"ALARM_TIMEOUT: Astra review in {git_ctx['repo_name']} was terminated after {duration_s:.1f}s "
+                    f"(hard timeout {timeout_s:g}s; {cmds} cmds, {format_tokens_compact(usage['total'])} tok, "
+                    f"{escalations} escalations)."
+                )
+            elif proc.returncode != 0 and is_quota_exhausted_error(final_msg, proc.stderr or ""):
+                status = "quota_exhausted"
+            else:
+                status = "error" if proc.returncode != 0 and not final_msg else "done"
+
+            telemetry_line = format_telemetry_line(
+                duration_s=duration_s,
+                tokens=usage["total"],
+                cmds=cmds,
+                escalations=escalations,
+                review_num=review_num,
+                review_cap=review_cap,
+            )
+            if timed_out:
+                ev_list = meta.get("event_summaries") or []
+                ev_summary = ", ".join(ev_list[-8:]) if ev_list else "none"
+                stderr_tail = (
+                    f"elapsed={duration_s:.1f}s timeout={timeout_s:g}s cmds={cmds} "
+                    f"tokens={usage['total']} escalations={escalations}\n"
+                    f"recent_events: {ev_summary}"
+                )
+            else:
+                stderr_tail = (proc.stderr or "").strip()
+
+            payload = {
+                "mode": "review",
+                "status": status,
+                "session_id": session_id,
+                "model": effective_model,
+                "effort": used_effort,
+                "speed": speed,
+                "sandbox": "read-only",
+                "cwd": cwd,
+                "telemetry": telemetry_line,
+                "alarms": alarms,
+                "message": final_msg,
+                "returncode": proc.returncode,
+            }
+            save_cached_output(session_id or "last", payload)
+            receipt = {
+                "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "mode": "review",
+                "session_id": session_id,
+                "cwd": collapse_home(cwd),
+                "repo_root": git_ctx["repo_collapsed"],
+                "git_branch": git_ctx["branch"],
+                "git_head": git_ctx["head"],
+                "review_scope_kind": scope_kind,
+                "review_scope_val": scope_val,
+                "review_num": review_num,
+                "review_cap": review_cap,
+                "extra_review_override": allow_extra_review,
+                "model": effective_model,
+                "effort": used_effort,
+                "speed": speed,
+                "sandbox": "read-only",
+                "status": status,
+                "gate_enabled": False,
+                "final_review_clean": is_review_clean(final_msg) if status == "done" else None,
+                "duration_s": duration_s,
+                "cmds": cmds,
+                "escalations": escalations,
+                "alarms": alarms,
+                "codex_tokens": usage,
+            }
+            release_review_slot(lease_id, receipt=receipt)
+            lease_released = True
+            emit_run_result(
+                mode="review",
+                session_id=session_id,
+                status=status,
+                model=effective_model,
+                effort=used_effort,
+                speed=speed,
+                cwd=cwd,
+                message=final_msg,
+                full=full,
+                stderr_tail=stderr_tail,
+                telemetry_line=telemetry_line,
+                alarms=alarms,
+            )
+            if status in ("error", "quota_exhausted", "alarm_timeout"):
+                sys.exit(1)
+    finally:
+        if not lease_released:
+            release_review_slot(lease_id)
+
+
+def run_resume(args: list[str]) -> None:
+    if "--help" in args or "-h" in args:
+        sys.stdout.write(RESUME_HELP + "\n")
+        return
+
+    cwd = os.getcwd()
+    model = DEFAULT_MODEL
+    explicit_model = False
+    effort, speed = run_defaults(RESUME_HELP)
+    sandbox: str | None = None
+    use_last = False
+    full = False
+    raw_prompt = False
+    images: list[str] = []
+    positionals: list[str] = []
+
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--cd":
+            if i + 1 >= len(args):
+                fail_usage("--cd requires a directory path", RESUME_HELP)
+            cwd = os.path.expanduser(args[i + 1])
+            i += 2
+        elif a == "--model":
+            if i + 1 >= len(args):
+                fail_usage("--model requires a model slug", RESUME_HELP)
+            model = args[i + 1].strip()
+            explicit_model = not is_inherit_model(model)
+            i += 2
+        elif a == "--sandbox":
+            if i + 1 >= len(args) or args[i + 1] not in VALID_SANDBOXES:
+                fail_usage(f"invalid --sandbox (valid: {', '.join(VALID_SANDBOXES)})", RESUME_HELP)
+            sandbox = args[i + 1]
+            i += 2
+        elif a == "--effort":
+            effort = parse_run_flag(args, i, RESUME_HELP)
+            i += 2
+        elif a == "--speed":
+            speed = parse_run_flag(args, i, RESUME_HELP)
+            i += 2
+        elif a == "--image":
+            if i + 1 >= len(args):
+                fail_usage("--image requires a file path", RESUME_HELP)
+            images.append(os.path.expanduser(args[i + 1]))
+            i += 2
+        elif a == "--last":
+            use_last = True
+            i += 1
+        elif a == "--raw-prompt":
+            raw_prompt = True
+            i += 1
+        elif a == "--full":
+            full = True
+            i += 1
+        elif a.startswith("-"):
+            fail_usage(f"unknown flag {a} for `resume`", RESUME_HELP)
+        else:
+            positionals.append(a)
+            i += 1
+
+    stdin_data = ""
+    if not sys.stdin.isatty():
+        stdin_data = sys.stdin.read().strip()
+
+    target_session = ""
+    if use_last:
+        prompt_text = " ".join(positionals).strip()
+    else:
+        if not positionals:
+            fail_usage("session_id (or --last) and follow-up prompt are required", RESUME_HELP)
+        target_session = positionals[0]
+        prompt_text = " ".join(positionals[1:]).strip()
+
+    if stdin_data:
+        prompt_text = f"{prompt_text}\n\n<context>\n{stdin_data}\n</context>" if prompt_text else stdin_data
+    if not prompt_text:
+        fail_usage("a follow-up prompt is required when resuming a session", RESUME_HELP)
+
+    if not raw_prompt:
+        prompt_text = (
+            f"{prompt_text}\n\n"
+            "(Reminder: begin your final reply with `DONE:`, `NEEDS_INPUT:`, `NEEDS_CONTEXT:`, or `BLOCKED:`.)"
+        )
+
+    codex_bin = find_codex()
+    if not codex_bin:
+        fail_runtime("codex CLI is not installed on PATH", "Install `@openai/codex` and run `codex login`")
+    ensure_codex_fresh(codex_bin, force=False)
+    ok, auth_msg = check_auth(codex_bin)
+    if not ok:
+        fail_runtime(f"Codex is not authenticated ({auth_msg})", "Run `codex login` in Antigravity terminal")
+
+    model, _ = resolve_cached_default_model(model, explicit_model)
+    cached = load_cached_output("" if use_last else target_session)
+    if sandbox is None:
+        saved_sb = cached.get("sandbox") if cached else None
+        sandbox = saved_sb if saved_sb in VALID_SANDBOXES else "workspace-write"
+    started_mono = time.monotonic()
+    run_started_utc = datetime.datetime.now(datetime.timezone.utc)
+    if use_last:
+        rec_last = recent_sessions(1)
+        baseline_sid = rec_last[0]["id"] if rec_last else (str(cached.get("session_id") or "") if cached else "")
+    else:
+        baseline_sid = target_session
+    base_usage, base_cmds, base_esc, has_base_rollout = read_rollout_baseline(baseline_sid)
+
+    with tempfile.TemporaryDirectory(prefix="astra-res-") as tmpdir:
+        last_file = pathlib.Path(tmpdir) / "last_message.txt"
+
+        def exec_resume_once(target_model: str, target_effort: str):
+            if last_file.exists():
+                last_file.unlink()
+            cmd = [
+                codex_bin,
+                "exec",
+                "resume",
+                *codex_run_options(target_model, target_effort, speed, sandbox),
+                "--trust",
+                "--skip-git-repo-check",
+                "--json",
+                "-o",
+                str(last_file),
+            ]
+            for img in images:
+                cmd.extend(["-i", img])
+            if use_last:
+                cmd.append("--last")
+            else:
+                cmd.append(target_session)
+            cmd.append("-")
+            pre_idx = snapshot_session_index()
+            p = subprocess.run(cmd, input=prompt_text, cwd=cwd, env=subprocess_env(), capture_output=True, text=True)
+            mon = EventMonitor(review_mode=False)
+            for ln in (p.stdout or "").splitlines():
+                mon.ingest_line(ln, source="stdout")
+            sid, fmsg, rmodel, usage, cmds, escalations = collect_telemetry_from_run(
+                p.stdout or "",
+                last_file,
+                session_id_hint=target_session,
+                monitor=mon,
+                returncode=p.returncode,
+                run_started_utc=run_started_utc,
+                pre_session_index=pre_idx,
+            )
+            if has_base_rollout and mon.rollout_loaded and baseline_sid and sid == baseline_sid:
+                rollout_delta = {k: max(0, mon.rollout_usage[k] - base_usage[k]) for k in usage}
+                delta_usage = dict(mon.stdout_usage) if mon.stdout_usage["total"] > rollout_delta["total"] else rollout_delta
+                delta_cmds = max(max(0, mon.rollout_cmd_count - base_cmds), mon.stdout_cmd_count)
+                delta_esc = max(max(0, mon.rollout_escalation_count - base_esc), mon.stdout_escalation_count)
+            elif mon.rollout_loaded and (not has_base_rollout or sid != baseline_sid):
+                # Session differed from pre-run baseline: never charge historical cumulative rollout tokens.
+                delta_usage = dict(mon.stdout_usage)
+                delta_cmds = mon.stdout_cmd_count
+                delta_esc = mon.stdout_escalation_count
+            else:
+                delta_usage, delta_cmds, delta_esc = usage, cmds, escalations
+            return p, sid, fmsg, rmodel, delta_usage, {
+                "cmds": delta_cmds,
+                "escalations": delta_esc,
+                "alarms": [],
+                "timed_out": False,
+            }
+
+        proc, session_id, final_msg, _, effective_model, used_effort, usage, meta = run_with_dynamic_fallbacks(
+            exec_resume_once, codex_bin, model, explicit_model, effort
+        )
+
+        effective_id = session_id or target_session
+        status = detect_status(final_msg, proc.returncode, proc.stderr or "")
+        duration_s = round(time.monotonic() - started_mono, 1)
+        cmds = int(meta.get("cmds") or 0)
+        escalations = int(meta.get("escalations") or 0)
+        review_cap = DEFAULT_REVIEW_CAP
+        telemetry_line = format_telemetry_line(
+            duration_s=duration_s,
+            tokens=usage["total"],
+            cmds=cmds,
+            escalations=escalations,
+            review_num=0,
+            review_cap=review_cap,
+        )
+        payload = {
+            "mode": "resume",
+            "status": status,
+            "session_id": effective_id,
+            "model": effective_model,
+            "effort": used_effort,
+            "speed": speed,
+            "sandbox": sandbox,
+            "cwd": cwd,
+            "telemetry": telemetry_line,
+            "alarms": [],
+            "message": final_msg,
+            "returncode": proc.returncode,
+        }
+        save_cached_output(effective_id or "last", payload)
+        append_run_receipt(
+            {
+                "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "mode": "resume",
+                "session_id": effective_id,
+                "cwd": collapse_home(cwd),
+                "model": effective_model,
+                "effort": used_effort,
+                "speed": speed,
+                "sandbox": sandbox,
+                "status": status,
+                "gate_enabled": False,
+                "duration_s": duration_s,
+                "cmds": cmds,
+                "escalations": escalations,
+                "codex_tokens": usage,
+            }
+        )
+        emit_run_result(
+            mode="resume",
+            session_id=effective_id,
+            status=status,
+            model=effective_model,
+            effort=used_effort,
+            speed=speed,
+            cwd=cwd,
+            message=final_msg,
+            full=full,
+            stderr_tail=(proc.stderr or "").strip(),
+            telemetry_line=telemetry_line,
+        )
+        if status in ("error", "quota_exhausted"):
+            sys.exit(1)
+
+
+def run_view(args: list[str]) -> None:
+    if "--help" in args or "-h" in args:
+        sys.stdout.write(VIEW_HELP + "\n")
+        return
+
+    full = False
+    use_last = False
+    positionals: list[str] = []
+    for a in args:
+        if a == "--full":
+            full = True
+        elif a == "--last":
+            use_last = True
+        elif a.startswith("-"):
+            fail_usage(f"unknown flag {a} for `view`", VIEW_HELP)
+        else:
+            positionals.append(a)
+
+    cache_dir = state_cache_dir()
+    if use_last or not positionals:
+        target_file = cache_dir / "last.json"
+    else:
+        safe_id = re.sub(r"[^a-zA-Z0-9_.-]", "_", positionals[0])
+        target_file = cache_dir / f"{safe_id}.json"
+
+    if not target_file.is_file():
+        fail_runtime(
+            "no cached Astra run output found for that session",
+            "Run `astra` to see recent sessions or `astra resume <session_id> \"Summarize your current state\"`",
+        )
+
+    data = json.loads(target_file.read_text(encoding="utf-8"))
+    saved_tel = str(data.get("telemetry") or "")
+    if not saved_tel:
+        saved_tel = format_telemetry_line(
+            duration_s=float(data.get("duration_s") or 0.0),
+            tokens=normalize_token_usage(data.get("codex_tokens"))["total"],
+            cmds=int(data.get("cmds") or 0),
+            escalations=int(data.get("escalations") or 0),
+            review_num=int(data.get("review_num") or 0),
+            review_cap=int(data.get("review_cap") or DEFAULT_REVIEW_CAP),
+        )
+    emit_run_result(
+        mode=data.get("mode", "view"),
+        session_id=data.get("session_id", ""),
+        status=data.get("status", "done"),
+        model=data.get("model", DEFAULT_MODEL),
+        effort=data.get("effort", DEFAULT_EFFORT),
+        speed=data.get("speed", "inherit"),
+        cwd=data.get("cwd", os.getcwd()),
+        message=data.get("message", ""),
+        full=full,
+        gate_summary=data.get("gate", ""),
+        gate_findings=data.get("gate_findings", ""),
+        telemetry_line=saved_tel,
+        alarms=data.get("alarms") if isinstance(data.get("alarms"), list) else None,
+    )
+
+
+def latest_rollout_file(session_filter: str = "") -> pathlib.Path | None:
+    pattern = str(pathlib.Path.home() / ".codex" / "sessions" / "*" / "*" / "*" / "*.jsonl")
+    files = glob.glob(pattern)
+    if session_filter:
+        files = [f for f in files if session_filter in os.path.basename(f)]
+    if not files:
+        return None
+    files.sort(key=lambda p: os.path.getmtime(p))
+    return pathlib.Path(files[-1])
+
+
+def format_rollout_event(raw_line: str, state: dict) -> str | None:
+    raw_line = raw_line.strip()
+    if not raw_line or not raw_line.startswith("{"):
+        return None
+    try:
+        ev = json.loads(raw_line)
+    except json.JSONDecodeError:
+        return None
+    etype = ev.get("type")
+    payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+    ptype = payload.get("type")
+
+    if etype == "session_meta":
+        sid = payload.get("session_id") or payload.get("id") or ""
+        cwd = collapse_home(str(payload.get("cwd") or ""))
+        state["session_id"] = sid
+        state["cwd"] = cwd
+        return f"\n=== Astra Session {sid} | cwd: {cwd} ==="
+
+    if etype == "turn_context":
+        mdl = payload.get("model")
+        if mdl and mdl != state.get("model"):
+            state["model"] = mdl
+            return f"[model] {mdl}"
+        return None
+
+    if etype == "event_msg" and ptype == "thread_settings_applied":
+        ts = payload.get("thread_settings") or {}
+        if not isinstance(ts, dict) or not ts:
+            return None
+        mdl = ts.get("model") or state.get("model") or "unknown"
+        eff = ts.get("reasoning_effort") or "unknown"
+        tier = ts.get("service_tier")
+        spd = "fast" if tier == "priority" else str(tier or "standard")
+        settings = f"[settings] model={mdl} | effort={eff} | speed={spd}"
+        if settings != state.get("settings"):
+            state["settings"] = settings
+            return settings
+        return None
+
+    if etype == "response_item":
+        if ptype == "message" and payload.get("role") == "assistant":
+            parts = []
+            for c in payload.get("content") or []:
+                if isinstance(c, dict) and isinstance(c.get("text"), str) and c["text"].strip():
+                    parts.append(c["text"].strip())
+            if parts:
+                text = "\n".join(parts)
+                if text != state.get("last_msg"):
+                    state["last_msg"] = text
+                    return f"\n[Astra] {text}"
+        elif ptype == "reasoning":
+            summaries = payload.get("summary") or []
+            s_parts = []
+            for s in summaries:
+                if isinstance(s, dict) and isinstance(s.get("text"), str) and s["text"].strip():
+                    s_parts.append(s["text"].strip())
+                elif isinstance(s, str) and s.strip():
+                    s_parts.append(s.strip())
+            if s_parts:
+                return f"[think] {' '.join(s_parts)}"
+        elif ptype == "custom_tool_call":
+            tname = payload.get("name") or "tool"
+            tinput = str(payload.get("input") or "").replace("\n", " ").strip()
+            if len(tinput) > 180:
+                tinput = tinput[:177] + "..."
+            return f"[tool:{tname}] {tinput}"
+        return None
+
+    if etype == "event_msg" and ptype == "token_count":
+        rl = payload.get("rate_limits") if isinstance(payload.get("rate_limits"), dict) else {}
+        prim = rl.get("primary") if isinstance(rl.get("primary"), dict) else {}
+        used_pct = prim.get("used_percent")
+        resets_at = prim.get("resets_at")
+        if isinstance(used_pct, (int, float)):
+            rem = round(max(0.0, 100.0 - float(used_pct)), 1)
+            if state.get("last_rem_pct") != rem:
+                state["last_rem_pct"] = rem
+                reset_str = ""
+                if isinstance(resets_at, (int, float)):
+                    dt = datetime.datetime.fromtimestamp(resets_at).strftime("%Y-%m-%d %H:%M")
+                    reset_str = f" | resets {dt}"
+                return f"[quota] ChatGPT Codex remaining: {rem}% ({used_pct}% used{reset_str})"
+    return None
+
+
+def watch_tail(lines: list[str], limit: int, state: dict) -> list[str]:
+    tail = lines[-limit:]
+    settings = state.get("settings")
+    if settings and settings not in tail:
+        tail.insert(0, settings)
+    return tail
+
+
+def run_watch(args: list[str]) -> None:
+    help_txt = (
+        "usage: astra watch [<session_id>] [--once]\n"
+        "Streams applied model, effort and speed, live commentary, tool calls and remaining ChatGPT quota %.\n"
+        "Press Ctrl+C to stop watching at any time (does NOT interrupt Astra)."
+    )
+    if "--help" in args or "-h" in args:
+        sys.stdout.write(help_txt + "\n")
+        return
+
+    once = False
+    session_filter = ""
+    for a in args:
+        if a == "--once":
+            once = True
+        elif a.startswith("-"):
+            fail_usage(f"unknown flag {a} for `watch`", help_txt)
+        else:
+            session_filter = a
+
+    cur_file = latest_rollout_file(session_filter)
+    if not cur_file:
+        sys.stdout.write("astra_watch: 0 Codex session logs found under ~/.codex/sessions\n")
+        return
+
+    state: dict = {}
+    if once:
+        rendered: list[str] = []
+        header_lines: list[str] = []
+        with open(cur_file, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                out = format_rollout_event(line, state)
+                if out:
+                    if out.startswith("\n=== Astra Session") or out.startswith("[model]"):
+                        header_lines.append(out)
+                    else:
+                        rendered.append(out)
+        for h in header_lines[:2]:
+            sys.stdout.write(h + "\n")
+        for r in watch_tail(rendered, 15, state):
+            sys.stdout.write(r + "\n")
+        return
+
+    sys.stdout.write("Watching live Astra stream (Ctrl+C exits viewer safely without stopping Astra)...\n")
+    sys.stdout.flush()
+    fh = open(cur_file, "r", encoding="utf-8", errors="replace")
+    try:
+        recent_buf: list[str] = []
+        for line in fh:
+            out = format_rollout_event(line, state)
+            if out:
+                if out.startswith("\n=== Astra Session") or out.startswith("[model]"):
+                    sys.stdout.write(out + "\n")
+                else:
+                    recent_buf.append(out)
+        for r in watch_tail(recent_buf, 12, state):
+            sys.stdout.write(r + "\n")
+        sys.stdout.flush()
+
+        last_switch_check = time.time()
+        while True:
+            line = fh.readline()
+            if line:
+                out = format_rollout_event(line, state)
+                if out:
+                    sys.stdout.write(out + "\n")
+                    sys.stdout.flush()
+            else:
+                time.sleep(0.4)
+                if not session_filter and time.time() - last_switch_check > 2.0:
+                    last_switch_check = time.time()
+                    newest = latest_rollout_file("")
+                    if newest and newest != cur_file:
+                        fh.close()
+                        cur_file = newest
+                        state = {}
+                        fh = open(cur_file, "r", encoding="utf-8", errors="replace")
+    except KeyboardInterrupt:
+        sys.stdout.write("\nStopped watching (Astra continues running in background).\n")
+    finally:
+        fh.close()
+
+
+def run_update(args: list[str]) -> None:
+    if "--help" in args or "-h" in args:
+        sys.stdout.write("usage: astra update\nRuns `codex update` non-interactively and clears stale model tier caches.\n")
+        return
+    if args:
+        fail_usage(f"unknown argument '{args[0]}' for `update`", "usage: astra update")
+    codex_bin = find_codex()
+    if not codex_bin:
+        fail_runtime("codex CLI is not installed on PATH", "Install `@openai/codex` and run `codex login`")
+    bumped, before_v, after_v = ensure_codex_fresh(codex_bin, force=True)
+    state = "updated" if bumped else "up_to_date"
+    sys.stdout.write(f"codex_update:\n  state: {state}\n  before: {before_v}\n  current: {after_v}\n")
+
+
+def parse_since_cutoff(since_str: str) -> datetime.datetime:
+    s = since_str.strip()
+    m = re.match(r"^(\d+)\s*([mhd])$", s, re.IGNORECASE)
+    if m:
+        qty = int(m.group(1))
+        unit = m.group(2).lower()
+        delta = (
+            datetime.timedelta(minutes=qty)
+            if unit == "m"
+            else (datetime.timedelta(hours=qty) if unit == "h" else datetime.timedelta(days=qty))
+        )
+        return datetime.datetime.now(datetime.timezone.utc) - delta
+    try:
+        iso = s.replace("Z", "+00:00")
+        dt = datetime.datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.astimezone(datetime.timezone.utc)
+    except ValueError:
+        fail_usage(f"invalid --since '{since_str}' (use e.g. 24h, 7d, 30m, or ISO timestamp)", STATS_HELP)
+        raise
+
+
+def parse_iso_utc(ts: str | None) -> datetime.datetime | None:
+    if not ts or not isinstance(ts, str):
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(ts.strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.astimezone(datetime.timezone.utc)
+    except ValueError:
+        return None
+
+
+def pct_str(num: int, den: int) -> str:
+    if den <= 0:
+        return "n/a"
+    return f"{(num / den) * 100:.1f}%"
+
+
+def run_stats(args: list[str]) -> None:
+    if "--help" in args or "-h" in args:
+        sys.stdout.write(STATS_HELP + "\n")
+        return
+
+    brains: list[str] = []
+    since_cutoff: datetime.datetime | None = None
+    cd_filter = ""
+
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--brain":
+            if i + 1 >= len(args):
+                fail_usage("--brain requires a conversation ID or transcript path", STATS_HELP)
+            brains.append(args[i + 1].strip())
+            i += 2
+        elif a == "--since":
+            if i + 1 >= len(args):
+                fail_usage("--since requires a duration (e.g. 24h) or ISO timestamp", STATS_HELP)
+            since_cutoff = parse_since_cutoff(args[i + 1])
+            i += 2
+        elif a == "--cd":
+            if i + 1 >= len(args):
+                fail_usage("--cd requires a directory path", STATS_HELP)
+            cd_filter = collapse_home(os.path.abspath(os.path.expanduser(args[i + 1])))
+            i += 2
+        elif a.startswith("-"):
+            fail_usage(f"unknown flag {a} for `stats`", STATS_HELP)
+        else:
+            fail_usage(f"unexpected argument '{a}' for `stats`", STATS_HELP)
+
+    # 1. Read Codex gate receipts from runs.jsonl (model-agnostic)
+    ledger = state_cache_dir() / "runs.jsonl"
+    receipts: list[dict] = []
+    if ledger.is_file():
+        try:
+            for line in ledger.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if since_cutoff is not None:
+                    dt = parse_iso_utc(rec.get("ts"))
+                    if dt is not None and dt < since_cutoff:
+                        continue
+                if cd_filter:
+                    cd_real = normalize_repo_path(cd_filter)
+                    rec_cands = {
+                        str(rec.get("cwd") or ""),
+                        str(rec.get("repo_root") or ""),
+                        normalize_repo_path(str(rec.get("cwd") or "")),
+                        normalize_repo_path(str(rec.get("repo_root") or "")),
+                    }
+                    targets = {cd_filter, cd_real}
+                    if not any(c and t and (c == t or c.startswith(t + os.sep)) for c in rec_cands for t in targets):
+                        continue
+                receipts.append(rec)
+        except OSError:
+            pass
+
+    gated = [
+        r
+        for r in receipts
+        if r.get("mode") == "task"
+        and r.get("gate_enabled")
+        and r.get("gate_state") not in (None, "skipped")
+    ]
+    early_exits = sum(
+        1
+        for r in receipts
+        if r.get("mode") == "task"
+        and r.get("gate_enabled")
+        and r.get("gate_state") in (None, "skipped")
+    )
+    first_wakeup_clean = sum(
+        1
+        for r in gated
+        if r.get("status") == "done"
+        and r.get("final_verify_passed") is not False
+        and r.get("final_review_clean") is not False
+    )
+    v1_clean = sum(
+        1
+        for r in gated
+        if r.get("rounds_used", 0) == 0
+        and r.get("v1_verify_passed") is not False
+        and r.get("v1_review_clean") is not False
+        and r.get("status") == "done"
+    )
+    defective_v1 = max(0, len(gated) - v1_clean)
+    self_healed = sum(1 for r in gated if r.get("self_healed") is True)
+    avg_rounds = (sum(int(r.get("rounds_used") or 0) for r in gated) / len(gated)) if gated else 0.0
+
+    codex_models: dict[str, dict[str, int]] = {}
+    for r in receipts:
+        mdl = str(r.get("model") or "unknown")
+        u = normalize_token_usage(r.get("codex_tokens"))
+        entry = codex_models.setdefault(mdl, {"runs": 0, "uncached_in": 0, "cached_in": 0, "out": 0, "total": 0})
+        entry["runs"] += 1
+        entry["uncached_in"] += max(0, u["in"] - u["cached"])
+        entry["cached_in"] += u["cached"]
+        entry["out"] += u["out"]
+        entry["total"] += u["total"]
+
+    # 2. Read Antigravity orchestrator transcripts (model-agnostic)
+    brain_root = pathlib.Path.home() / ".gemini" / "antigravity" / "brain"
+    transcript_files: list[pathlib.Path] = []
+    if brains:
+        for b_arg in brains:
+            p = pathlib.Path(os.path.expanduser(b_arg))
+            if p.is_file():
+                transcript_files.append(p)
+            elif p.is_dir() and (p / ".system_generated" / "logs" / "transcript.jsonl").is_file():
+                transcript_files.append(p / ".system_generated" / "logs" / "transcript.jsonl")
+            else:
+                cand = brain_root / b_arg / ".system_generated" / "logs" / "transcript.jsonl"
+                if cand.is_file():
+                    transcript_files.append(cand)
+                else:
+                    fail_runtime(f"transcript not found for --brain '{b_arg}'", "Pass a valid conversation ID or path to transcript.jsonl")
+    elif brain_root.is_dir():
+        for cand in sorted(brain_root.glob("*/.system_generated/logs/transcript.jsonl")):
+            try:
+                raw_txt = cand.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if re.search(r"(?:bin/astra|\bastra\s+(?:task|resume|review|watch|view)\b)", raw_txt):
+                transcript_files.append(cand)
+
+    orch_convs = 0
+    orch_steps = 0
+    orch_uncached = 0
+    orch_cache = 0
+    orch_out = 0
+    orch_tasks = 0
+    orch_reviews = 0
+    orch_resumes = 0
+    orch_watch = 0
+    orch_view = 0
+    mid_switches = 0
+    mid_switch_uncached = 0
+    orch_models: dict[str, dict[str, int]] = {}
+
+    cmd_re = re.compile(r"(?:bin/astra|\bastra)\s+(task|review|resume|watch|view)\b")
+    for tf in transcript_files:
+        try:
+            rows = [json.loads(ln) for ln in tf.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        except (OSError, json.JSONDecodeError):
+            continue
+        first_astra_i: int | None = None
+        for idx, row in enumerate(rows):
+            if row.get("type") != "PLANNER_RESPONSE":
+                continue
+            for tc in row.get("tool_calls") or []:
+                if tc.get("name") == "run_command":
+                    targs = tc.get("args") or tc.get("arguments") or {}
+                    cmd = str(targs.get("CommandLine") or "")
+                    if cmd_re.search(cmd):
+                        first_astra_i = idx
+                        break
+            if first_astra_i is not None:
+                break
+        if first_astra_i is None:
+            continue
+        start_i = first_astra_i
+        while start_i > 0 and rows[start_i].get("type") != "USER_INPUT":
+            start_i -= 1
+
+        conv_had_steps = False
+        prev_model: str | None = None
+        saw_compact = False
+        for row in rows[start_i:]:
+            rtype = row.get("type")
+            if rtype == "CHECKPOINT":
+                saw_compact = True
+                continue
+            if rtype == "USER_INPUT":
+                if "/compact" in str(row.get("content") or ""):
+                    saw_compact = True
+                continue
+            if rtype != "PLANNER_RESPONSE":
+                continue
+            if since_cutoff is not None:
+                dt = parse_iso_utc(row.get("created_at"))
+                if dt is not None and dt < since_cutoff:
+                    continue
+            conv_had_steps = True
+            mdl = str(row.get("model") or "unknown")
+            inp = int(row.get("input_tokens") or 0)
+            ca = int(row.get("cache_read_tokens") or 0)
+            out = int(row.get("output_tokens") or 0)
+            orch_steps += 1
+            orch_uncached += inp
+            orch_cache += ca
+            orch_out += out
+            md = orch_models.setdefault(mdl, {"steps": 0, "uncached_in": 0, "cache_read": 0, "out": 0, "total": 0})
+            md["steps"] += 1
+            md["uncached_in"] += inp
+            md["cache_read"] += ca
+            md["out"] += out
+            md["total"] += inp + ca + out
+
+            if prev_model is not None and mdl != prev_model and ca == 0 and not saw_compact:
+                mid_switches += 1
+                mid_switch_uncached += inp
+            prev_model = mdl
+            saw_compact = False
+
+            for tc in row.get("tool_calls") or []:
+                if tc.get("name") == "run_command":
+                    targs = tc.get("args") or tc.get("arguments") or {}
+                    cmd = str(targs.get("CommandLine") or "")
+                    for sub in cmd_re.findall(cmd):
+                        if sub == "task":
+                            orch_tasks += 1
+                        elif sub == "review":
+                            orch_reviews += 1
+                        elif sub == "resume":
+                            orch_resumes += 1
+                        elif sub == "watch":
+                            orch_watch += 1
+                        elif sub == "view":
+                            orch_view += 1
+        if conv_had_steps:
+            orch_convs += 1
+
+    # 3. Emit AXI TOON output (surface recent alarms first!)
+    recent_alarms = load_alarm_records(since_cutoff=since_cutoff, cd_filter=cd_filter)
+    sys.stdout.write("astra_stats:\n")
+    if not recent_alarms:
+        sys.stdout.write("  recent_alarms: 0 alarms recorded in ~/.codex/tmp/astra-orchestrator/alarms.jsonl\n")
+    else:
+        shown_alarms = list(reversed(recent_alarms))[:15]
+        sys.stdout.write(f"  recent_alarms_count: {len(recent_alarms)} (showing latest {len(shown_alarms)})\n")
+        sys.stdout.write(f"  recent_alarms[{len(shown_alarms)}]{{ts,repo,code,severity,detail}}:\n")
+        for al in shown_alarms:
+            ts_v = str(al.get("ts") or "")
+            rp_v = escape_toon_str(str(al.get("repo") or "unknown"))
+            cd_v = str(al.get("code") or "alarm")
+            sv_v = str(al.get("severity") or "soft")
+            dt_v = escape_toon_str(str(al.get("detail") or ""))
+            sys.stdout.write(f'    {ts_v},"{rp_v}",{cd_v},{sv_v},"{dt_v}"\n')
+    sys.stdout.write("  gate_kpis:\n")
+    if not receipts:
+        sys.stdout.write("    runs: 0 gate receipts recorded yet in ~/.codex/tmp/astra-orchestrator/runs.jsonl\n")
+    else:
+        sys.stdout.write(f"    total_runs: {len(receipts)}\n")
+        sys.stdout.write(f"    gated_tasks: {len(gated)}\n")
+        if early_exits:
+            sys.stdout.write(f"    early_exits: {early_exits} (needs_input/blocked/quota before gate)\n")
+        sys.stdout.write(f"    first_wakeup_clean: {first_wakeup_clean}/{len(gated)} ({pct_str(first_wakeup_clean, len(gated))})\n")
+        sys.stdout.write(f"    v1_clean: {v1_clean}/{len(gated)} ({pct_str(v1_clean, len(gated))})\n")
+        sys.stdout.write(f"    self_healed: {self_healed}/{defective_v1} ({pct_str(self_healed, defective_v1)})\n")
+        sys.stdout.write(f"    avg_fix_rounds: {avg_rounds:.2f}\n")
+        if codex_models:
+            sys.stdout.write(f"    codex_models[{len(codex_models)}]{{model,runs,uncached_in,cached_in,out,total}}:\n")
+            for mdl, d in sorted(codex_models.items()):
+                sys.stdout.write(f"      {mdl},{d['runs']},{d['uncached_in']},{d['cached_in']},{d['out']},{d['total']}\n")
+
+    sys.stdout.write("  orchestrator_kpis:\n")
+    if orch_convs == 0:
+        sys.stdout.write("    conversations: 0 Astra-orchestrated transcripts matched\n")
+    else:
+        new_compute = orch_uncached + orch_out
+        total_toks = orch_uncached + orch_cache + orch_out
+        new_per_task = round(new_compute / orch_tasks) if orch_tasks else 0
+        tot_per_task = round(total_toks / orch_tasks) if orch_tasks else 0
+        sys.stdout.write(f"    conversations: {orch_convs}\n")
+        sys.stdout.write(f"    steps: {orch_steps}\n")
+        sys.stdout.write(f"    astra_calls: task={orch_tasks}, review={orch_reviews}, resume={orch_resumes}\n")
+        sys.stdout.write(f"    polling_and_view_calls: {orch_watch + orch_view} (watch={orch_watch}, view={orch_view})\n")
+        sys.stdout.write(f"    new_compute_tokens: {new_compute}\n")
+        sys.stdout.write(f"    cache_read_tokens: {orch_cache}\n")
+        sys.stdout.write(f"    total_tokens: {total_toks}\n")
+        sys.stdout.write(f"    new_compute_per_task: {new_per_task}\n")
+        sys.stdout.write(f"    total_per_task: {tot_per_task}\n")
+        sys.stdout.write(f"    mid_exec_model_switches: {mid_switches} (uncached_tokens={mid_switch_uncached})\n")
+        if orch_models:
+            sys.stdout.write(f"    orchestrator_models[{len(orch_models)}]{{model,steps,uncached_in,cache_read,out,total}}:\n")
+            for mdl, d in sorted(orch_models.items()):
+                sys.stdout.write(f"      {mdl},{d['steps']},{d['uncached_in']},{d['cache_read']},{d['out']},{d['total']}\n")
+
+
+def main() -> None:
+    argv = sys.argv[1:]
+    if not argv:
+        cmd_home()
+        return
+    sub = argv[0]
+    rest = argv[1:]
+    if sub in ("-h", "--help", "help"):
+        cmd_home()
+        sys.stdout.write("\n" + HOME_HELP + "\n")
+        return
+    if sub == "task":
+        parse_and_run_task(rest)
+    elif sub == "review":
+        run_review(rest)
+    elif sub == "resume":
+        run_resume(rest)
+    elif sub == "view":
+        run_view(rest)
+    elif sub == "watch":
+        run_watch(rest)
+    elif sub == "stats":
+        run_stats(rest)
+    elif sub == "update":
+        run_update(rest)
+    else:
+        fail_usage(f"unknown subcommand '{sub}' (valid: task, review, resume, view, watch, stats, update)", HOME_HELP)
+
+
+if __name__ == "__main__":
+    main()
