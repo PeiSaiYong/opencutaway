@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 /**
- * Hydrate taste-skill's 34 MB binary assets/ pack on demand without committing binaries to Git.
+ * Hydrate taste-skill's binary assets/ pack on demand without committing heavy binaries to Git.
  *
  * Usage:
- *   node scripts/hydrate-assets.mjs [--check] [--json]
+ *   node scripts/hydrate-assets.mjs [--check] [--json] [--help]
  *
  * Resolution order:
- *   1. Existing <skill>/assets (with all core sentinels) -> already hydrated (no-op)
+ *   1. Existing <skill>/assets (with all core sentinels at current commit) -> already hydrated (no-op)
  *   2. Local ~/.agents/skills/design-taste-frontend/assets -> symlink in <10ms
  *   3. Cached ~/.cache/agent-kit/taste-skill-assets-<sha12>/assets -> symlink in <10ms
  *   4. Sparse-checkout pinned commit from https://github.com/Leonxlnx/taste-skill.git into cache -> symlink
@@ -18,7 +18,9 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   readdirSync,
+  readlinkSync,
   renameSync,
   rmSync,
   symlinkSync,
@@ -28,8 +30,16 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+const rawArgs = process.argv.slice(2);
+if (rawArgs.includes("--help") || rawArgs.includes("-h")) {
+  process.stdout.write(
+    "Usage: node scripts/hydrate-assets.mjs [--check] [--json]\nHydrate taste-skill's assets/ pack on demand into ~/.cache/agent-kit or link ~/.agents/skills/design-taste-frontend/assets.\n"
+  );
+  process.exit(0);
+}
+
 const REPO_URL = process.env.TASTE_SKILL_REPO_URL || "https://github.com/Leonxlnx/taste-skill.git";
-const PINNED_COMMIT = "952435f63acece7d2fcb4b4d3c1786c1c43603e0";
+const PINNED_COMMIT = "bada7b70eb0c0f0d59ebfeac5c3022d54646b0eb";
 const SUBPATH = "skills/taste-skill/assets";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -43,7 +53,7 @@ const REQUIRED_SENTINELS = [
   "starter.html",
 ];
 
-const args = new Set(process.argv.slice(2));
+const args = new Set(rawArgs);
 const checkOnly = args.has("--check");
 const asJson = args.has("--json");
 
@@ -63,6 +73,35 @@ function hasAllSentinels(dirPath) {
   return REQUIRED_SENTINELS.every((rel) => existsSync(path.join(dirPath, rel)));
 }
 
+function hasFreshStampOrUnstamped(parentDir) {
+  const stampFile = path.join(parentDir, ".agent-kit-commit");
+  if (!existsSync(stampFile)) return true;
+  try {
+    const stamp = readFileSync(stampFile, "utf8").trim();
+    if (/^[0-9a-f]{40}$/i.test(stamp) && stamp.toLowerCase() !== PINNED_COMMIT.toLowerCase()) {
+      return false;
+    }
+  } catch {}
+  return true;
+}
+
+function isTargetCurrent() {
+  if (!hasAllSentinels(TARGET_ASSETS)) return false;
+  try {
+    const lst = lstatSync(TARGET_ASSETS);
+    if (lst.isSymbolicLink()) {
+      const target = readlinkSync(TARGET_ASSETS);
+      const cacheMatch = target.match(/taste-skill-assets-([0-9a-f]{12})/i);
+      if (cacheMatch && cacheMatch[1].toLowerCase() !== PINNED_COMMIT.slice(0, 12).toLowerCase()) {
+        return false;
+      }
+      const resolvedParent = path.dirname(path.resolve(path.dirname(TARGET_ASSETS), target));
+      if (!hasFreshStampOrUnstamped(resolvedParent)) return false;
+    }
+  } catch {}
+  return true;
+}
+
 function linkAssets(srcDir) {
   let lst = null;
   try {
@@ -71,7 +110,10 @@ function linkAssets(srcDir) {
   if (lst) {
     if (lst.isSymbolicLink()) {
       unlinkSync(TARGET_ASSETS);
-    } else if (lst.isDirectory() && readdirSync(TARGET_ASSETS).length === 0) {
+    } else if (
+      lst.isDirectory() &&
+      (readdirSync(TARGET_ASSETS).length === 0 || existsSync(path.join(TARGET_ASSETS, ".taste-core-2.6")))
+    ) {
       rmSync(TARGET_ASSETS, { recursive: true, force: true });
     } else {
       return {
@@ -84,7 +126,7 @@ function linkAssets(srcDir) {
   return { ok: true };
 }
 
-if (hasAllSentinels(TARGET_ASSETS)) {
+if (isTargetCurrent()) {
   emit({ status: "already_hydrated", assets: TARGET_ASSETS, source: "local" }, 0);
 }
 
@@ -101,7 +143,7 @@ if (checkOnly) {
 
 const homeDir = os.homedir();
 const localExternal = path.join(homeDir, ".agents", "skills", "design-taste-frontend", "assets");
-if (hasAllSentinels(localExternal)) {
+if (hasAllSentinels(localExternal) && hasFreshStampOrUnstamped(path.dirname(localExternal))) {
   const res = linkAssets(localExternal);
   if (!res.ok) emit({ status: "error", assets: TARGET_ASSETS, error: res.error }, 1);
   emit({ status: "hydrated", assets: TARGET_ASSETS, source: localExternal }, 0);

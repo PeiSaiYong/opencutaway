@@ -1,7 +1,7 @@
 {
   "version": 1,
   "source": "PeiSaiYong/agent-kit",
-  "kitVersion": "0.15.55",
+  "kitVersion": "0.15.60",
   "skills": [
     "animation-vocabulary",
     "apple-design",
@@ -31,6 +31,7 @@
     "principal-architect",
     "reverse-engineer-anything",
     "review-animations",
+    "taste-copywriting",
     "taste-skill",
     "url2mcp"
   ]
